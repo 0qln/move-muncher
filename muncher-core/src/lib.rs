@@ -8,13 +8,18 @@
 use engine::core::{
     bitboard::Bitboard,
     color::{Color, colors},
-    coordinates::{Square, castling as castling_utils, compass_rose, files, pawn_utils},
+    coordinates::{EpCaptureSquare, Square, castling as castling_utils, compass_rose, files, pawn_utils},
     move_iter::{bishop, king, knight, pawn, rook, sliding_piece::SlidingAttacks},
     piece::{Piece, piece_type},
-    position::PieceInfo,
+    position::{FenParseError, PieceInfo, fen},
 };
+use engine::core::{castling::castling_sides::*, color::colors::*};
+use engine::uci::tokens::Tokenizer;
 use ghost_cell::{GhostCell, GhostToken};
 use std::marker::PhantomData;
+pub type RtMove = engine::core::r#move::Move;
+pub type RtTurn = engine::core::turn::Turn;
+pub type RtCastling = engine::core::castling::CastlingRights;
 
 pub trait Turn {
     type Next: Turn;
@@ -51,7 +56,7 @@ pub mod turns {
     }
 }
 
-/// KING_WHITE=0b1000, QUEEN_WHITE=0b0100, KING_BLACK=0b0010, QUEEN_BLACK=0b0001.
+/// QUEEN_WHITE=0b0001, QUEEN_BLACK=0b0010, KING_WHITE=0b0100, KING_BLACK=0b1000.
 #[allow(non_camel_case_types)]
 #[rustfmt::skip]
 pub const trait Castling {
@@ -60,16 +65,16 @@ pub const trait Castling {
     type Take_BK: Castling;
     type Take_BQ: Castling;
 
-    const RIGHTS: u8;
-    fn has_w_k() -> bool { Self::RIGHTS & 0b1000 != 0 }
-    fn has_w_q() -> bool { Self::RIGHTS & 0b0100 != 0 }
-    fn has_b_k() -> bool { Self::RIGHTS & 0b0010 != 0 }
-    fn has_b_q() -> bool { Self::RIGHTS & 0b0001 != 0 }
-    fn has_any() -> bool { Self::RIGHTS != 0 }
-    fn has_w() -> bool { Self::RIGHTS & 0b1100 != 0 }
-    fn has_b() -> bool { Self::RIGHTS & 0b0011 != 0 }
+    const RIGHTS: RtCastling;
+    fn has_w_q() -> bool { Self::RIGHTS.is_true(QUEEN_SIDE, WHITE) }
+    fn has_b_q() -> bool { Self::RIGHTS.is_true(QUEEN_SIDE, BLACK) }
+    fn has_w_k() -> bool { Self::RIGHTS.is_true(KING_SIDE, WHITE) }
+    fn has_b_k() -> bool { Self::RIGHTS.is_true(KING_SIDE, BLACK) }
+    fn has_any() -> bool { Self::RIGHTS.is_empty() }
+    fn has_w() -> bool { Self::RIGHTS.v() & castling::PAT_WHITE != 0 }
+    fn has_b() -> bool { Self::RIGHTS.v() & castling::PAT_BLACK != 0 }
     fn has_color<T: Turn>() -> bool {
-        if T::COLOR == colors::WHITE { Self::has_w() } else { Self::has_b() }
+        if T::COLOR == WHITE { Self::has_w() } else { Self::has_b() }
     }
 
     type Take_Q<T: Turn>: Castling;
@@ -80,18 +85,26 @@ pub const trait Castling {
 }
 
 pub mod castling {
+
     use super::*;
+
+    pub const PAT_WHITE: u8 = PAT_WHITE_KING | PAT_WHITE_QUEEN;
+    pub const PAT_BLACK: u8 = PAT_BLACK_KING | PAT_BLACK_QUEEN;
+    pub const PAT_WHITE_QUEEN: u8 = RtCastling::pattern(QUEEN_SIDE, WHITE); // todo: static asserts: `eq to 0b0001`
+    pub const PAT_BLACK_QUEEN: u8 = RtCastling::pattern(QUEEN_SIDE, BLACK); // 0b0010;
+    pub const PAT_WHITE_KING: u8 = RtCastling::pattern(KING_SIDE, WHITE); //0b0100;
+    pub const PAT_BLACK_KING: u8 = RtCastling::pattern(KING_SIDE, BLACK); // 0b1000;
 
     macro_rules! impl_castling_states {
         ($( ($st:ident, $t1000:ident, $t0100:ident, $t0010:ident, $t0001:ident, $rights:literal) ),* $(,)?) => {
             $(
                 pub struct $st;
                 impl Castling for $st {
-                    type Take_WK = $t1000;
-                    type Take_WQ = $t0100;
-                    type Take_BK = $t0010;
-                    type Take_BQ = $t0001;
-                    const RIGHTS: u8 = $rights;
+                    type Take_WQ = $t0001;
+                    type Take_BQ = $t0010;
+                    type Take_WK = $t0100;
+                    type Take_BK = $t1000;
+                    const RIGHTS: RtCastling = unsafe { RtCastling::from_v($rights) };
                     type Take_K<T: Turn> = <T as Turn>::Castling_TakeK<Self>;
                     type Take_Q<T: Turn> = <T as Turn>::Castling_TakeQ<Self>;
                     type Next<M: Move, T: Turn> = <M::Flag as MoveFlag>::ApplyCastling<Self, T>;
@@ -171,15 +184,16 @@ impl<F: MoveFlag> Move for MoveValue<F> {
 /// `Pos`; only the *square* is runtime.
 pub struct Board {
     pieces: PieceInfo,
-    ep_square: Option<Square>,
-    castling: u8,
+    ep_square: EpCaptureSquare,
+    // todo: make castling state comp time?
+    castling: RtCastling,
 }
 
 #[derive(Clone, Copy)]
 pub struct Undo {
     captured: Option<(Square, Piece)>,
-    prev_ep: Option<Square>,
-    prev_castling: u8,
+    prev_ep: EpCaptureSquare,
+    prev_castling: RtCastling,
 }
 
 impl Board {
@@ -193,22 +207,15 @@ impl Board {
         self.pieces.put_piece(sq, piece, &mut ());
     }
 
-    fn begin_move(&mut self, captured: Option<(Square, Piece)>, from: Square, us: Color) -> Undo {
+    fn begin_move(&mut self, captured: Option<(Square, Piece)>, from: Square, _us: Color) -> Undo {
         let prev_ep = self.ep_square;
         let prev_castling = self.castling;
-        self.ep_square = None;
+        self.ep_square = EpCaptureSquare::none();
 
-        // A king or rook moving off its home square forfeits that side's
-        // castling right. (Capturing an enemy rook on its home square is the
-        // dedicated capture flags' job, not this generic path's.)
-        let rank = castling_utils::castling_rank(us);
-        if from == Square::from((files::E, rank)) {
-            self.castling &= !(0b1100u8 >> (us.v() * 2));
-        } else if from == Square::from((files::A, rank)) {
-            self.castling &= !(0b0100u8 >> (us.v() * 2));
-        } else if from == Square::from((files::H, rank)) {
-            self.castling &= !(0b1000u8 >> (us.v() * 2));
-        }
+        // A king or rook leaving its home square forfeits the matching rights.
+        // (Captured home rooks are handled by the capture flags /
+        // `forfeit_captured_rook`.)
+        self.castling.apply_mask(RtCastling::get_mask(from));
 
         Undo {
             captured,
@@ -222,61 +229,14 @@ impl Board {
         self.castling = undo.prev_castling;
     }
 
-    /// Forfeit a castling right by clearing the given bit(s).
-    fn forfeit_castling(&mut self, mask: u8) {
-        self.castling &= !mask;
-    }
-
     /// Capturing an enemy rook on its home square forfeits that side's castling
     /// right. Promotion captures are the only captures that still need this
     /// runtime check: a pawn landing on the back rank may take a home rook.
-    fn forfeit_captured_rook(&mut self, to: Square, us: Color) {
-        let them = !us;
-        let their_rank = castling_utils::castling_rank(them);
-        if to == Square::from((files::A, their_rank)) {
-            self.castling &= !(0b0100u8 >> (them.v() * 2));
-        } else if to == Square::from((files::H, their_rank)) {
-            self.castling &= !(0b1000u8 >> (them.v() * 2));
-        }
+    fn forfeit_captured_rook(&mut self, to: Square, _us: Color) {
+        self.castling.apply_mask(RtCastling::get_mask(to));
     }
 
-    // TODO: make the nephrid package take an interface for a board and then reuse that logic?
-    /// Build a board from the piece-placement field of a FEN (turn, castling and
-    /// en-passant are supplied as type parameters on `Pos`, not stored here).
-    pub fn from_fen(piece_placement: &str) -> Self {
-        let mut board = Board::default();
-        let mut sq: i32 = 56; // a8
-        for c in piece_placement.chars() {
-            match c {
-                '/' => sq -= 16,
-                '1'..='8' => sq += c as i32 - '0' as i32,
-                'p' | 'n' | 'b' | 'r' | 'q' | 'k' | 'P' | 'N' | 'B' | 'R' | 'Q' | 'K' => {
-                    let color = if c.is_ascii_uppercase() { colors::WHITE } else { colors::BLACK };
-                    let pt = match c.to_ascii_lowercase() {
-                        'p' => piece_type::PAWN,
-                        'n' => piece_type::KNIGHT,
-                        'b' => piece_type::BISHOP,
-                        'r' => piece_type::ROOK,
-                        'q' => piece_type::QUEEN,
-                        _ => piece_type::KING,
-                    };
-                    // Safety: `sq` is kept within 0..64.
-                    board
-                        .pieces
-                        .put_piece(unsafe { Square::from_v(sq as u8) }, Piece::from((color, pt)), &mut ());
-                    sq += 1;
-                }
-                ' ' => break,
-                _ => {}
-            }
-        }
-        board
-    }
-
-    pub fn initial() -> Self {
-        Self::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR")
-    }
-
+    // todo: use nephrid::engine's FenExport interface
     pub fn to_fen(&self) -> String {
         let mut out = String::new();
         for rank in (0..8i32).rev() {
@@ -318,8 +278,8 @@ impl Default for Board {
     fn default() -> Self {
         Board {
             pieces: PieceInfo::default(),
-            ep_square: None,
-            castling: 0,
+            ep_square: EpCaptureSquare::none(),
+            castling: RtCastling::empty(),
         }
     }
 }
@@ -375,8 +335,9 @@ mod move_flags {
         fn make(board: &mut Board, from: Square, to: Square, us: Color) -> Undo {
             let undo = board.begin_move(None, from, us);
             board.move_piece(from, to);
-            // The capture square is the doubled pawn's destination square.
-            board.ep_square = Some(to);
+            // SAFETY: if the input move is a double pawn push, this is correct. The
+            // capture square is the doubled pawn's destination square.
+            board.ep_square = unsafe { EpCaptureSquare::some(to) };
             undo
         }
         fn unmake(board: &mut Board, from: Square, to: Square, _us: Color, undo: Undo) {
@@ -409,7 +370,7 @@ mod move_flags {
             let captured = board.remove_piece(to);
             let undo = board.begin_move(Some((to, captured)), from, us);
             let them = !us;
-            board.forfeit_castling(0b0100u8 >> (them.v() * 2));
+            board.castling.set_false(QUEEN_SIDE, them);
             board.move_piece(from, to);
             undo
         }
@@ -428,7 +389,7 @@ mod move_flags {
             let captured = board.remove_piece(to);
             let undo = board.begin_move(Some((to, captured)), from, us);
             let them = !us;
-            board.forfeit_castling(0b1000u8 >> (them.v() * 2));
+            board.castling.set_false(KING_SIDE, them);
             board.move_piece(from, to);
             undo
         }
@@ -679,8 +640,8 @@ where
         king_sq: Square,
         checkers: Bitboard,
         blockers: Bitboard,
-        ep_capture: Option<Square>,
-        castling: u8,
+        ep_capture: EpCaptureSquare,
+        castling: RtCastling,
     }
 
     let us = T::COLOR;
@@ -875,8 +836,16 @@ where
             emit_shift!(move_flags::DoublePawnPush, pawn_utils::forward(dbl_from, dstep) & quiet_mask, dstep);
 
             // Captures (non-promoting): west and east, guarding against file wrap.
-            emit_shift!(move_flags::Capture, pawn_utils::forward((unpinned & non_promo) & !a_file, west) & capture_mask, west);
-            emit_shift!(move_flags::Capture, pawn_utils::forward((unpinned & non_promo) & !h_file, east) & capture_mask, east);
+            emit_shift!(
+                move_flags::Capture,
+                pawn_utils::forward((unpinned & non_promo) & !a_file, west) & capture_mask,
+                west
+            );
+            emit_shift!(
+                move_flags::Capture,
+                pawn_utils::forward((unpinned & non_promo) & !h_file, east) & capture_mask,
+                east
+            );
 
             // Captures (promoting).
             for to in pawn_utils::forward((unpinned & promo_pawns) & !a_file, west) & capture_mask {
@@ -983,26 +952,26 @@ where
         // `Ep::AVAILABLE` is a compile-time constant, so this whole block is
         // eliminated when the position has no en-passant square.
         if Ep::AVAILABLE {
-            if let Some(cap) = s.ep_capture {
-                let tgt_bb = pawn_utils::forward(Bitboard::from(cap), step);
-                let tgt = tgt_bb.lsb().unwrap();
-                let ep_from = pawn_utils::backward(pawn_utils::forward(pawns & !a_file, west) & tgt_bb, west)
-                    | pawn_utils::backward(pawn_utils::forward(pawns & !h_file, east) & tgt_bb, east);
-                for from in ep_from {
-                    let legal = {
-                        let board = pos.board.borrow_mut(token);
-                        let captured = board.remove_piece(cap);
-                        board.move_piece(from, tgt);
-                        let occ_after = board.pieces.get_occupancy();
-                        let enemy_after = piece_array(&board.pieces, !us);
-                        let legal = attackers_to(s.king_sq, occ_after, !us, &enemy_after).is_empty();
-                        board.move_piece(tgt, from);
-                        board.put_piece(cap, captured);
-                        legal
-                    };
-                    if legal {
-                        emit!(move_flags::EnPassant, from, tgt);
-                    }
+            // SAFETY: we only enter this path if Ep is AVAILABLE.
+            let cap = unsafe { s.ep_capture.v().unwrap_unchecked() };
+            let tgt_bb = pawn_utils::forward(Bitboard::from(cap), step);
+            let tgt = tgt_bb.lsb().unwrap();
+            let ep_from = pawn_utils::backward(pawn_utils::forward(pawns & !a_file, west) & tgt_bb, west)
+                | pawn_utils::backward(pawn_utils::forward(pawns & !h_file, east) & tgt_bb, east);
+            for from in ep_from {
+                let legal = {
+                    let board = pos.board.borrow_mut(token);
+                    let captured = board.remove_piece(cap);
+                    board.move_piece(from, tgt);
+                    let occ_after = board.pieces.get_occupancy();
+                    let enemy_after = piece_array(&board.pieces, !us);
+                    let legal = attackers_to(s.king_sq, occ_after, !us, &enemy_after).is_empty();
+                    board.move_piece(tgt, from);
+                    board.put_piece(cap, captured);
+                    legal
+                };
+                if legal {
+                    emit!(move_flags::EnPassant, from, tgt);
                 }
             }
         }
@@ -1032,6 +1001,7 @@ where
         }
     }
 
+    // todo: also most of this can be optimized away by keeping track of castling at comp time.
     // Castling. Rights
     // are tracked at runtime in `Board::castling` and cleared when a king or
     // rook moves (or an enemy rook is captured on its home square); the home-
@@ -1040,7 +1010,7 @@ where
         let rank = castling_utils::castling_rank(us);
         let home_king = Square::from((files::E, rank));
         let occ_no_king = s.occ & !Bitboard::from(s.king_sq);
-        if s.castling & (0b1000u8 >> (us.v() * 2)) != 0
+        if s.castling.is_true(KING_SIDE, us)
             && s.king_sq == home_king
             && !(s.us[3] & Bitboard::from(Square::from((files::H, rank)))).is_empty()
         {
@@ -1054,7 +1024,7 @@ where
                 emit!(move_flags::KingCastle, s.king_sq, g);
             }
         }
-        if s.castling & (0b0100u8 >> (us.v() * 2)) != 0
+        if s.castling.is_true(QUEEN_SIDE, us)
             && s.king_sq == home_king
             && !(s.us[3] & Bitboard::from(Square::from((files::A, rank)))).is_empty()
         {
@@ -1074,61 +1044,39 @@ where
     acc
 }
 
-/// Runtime side to move, used only to parse a FEN; the type-level `Turn` carries
-/// the actual side through `perft`.
+/// Runtime side to move.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Side {
+pub enum RtSide {
     White,
     Black,
 }
 
-fn parse_square(s: &str) -> Square {
-    let b = s.as_bytes();
-    let file = (b[0] - b'a') as u8;
-    let rank = (b[1] - b'1') as u8;
-    // Safety: `file` and `rank` are each in 0..8, so the index is in 0..64.
-    unsafe { Square::from_v(rank * 8 + file) }
+const impl From<RtTurn> for RtSide {
+    fn from(turn: RtTurn) -> Self {
+        if turn == colors::WHITE { RtSide::White } else { RtSide::Black }
+    }
 }
 
 /// Parse a FEN into a board, the side to move, and the castling-rights bitmask.
-pub fn parse_fen(fen: &str) -> (Board, Side, u8) {
-    let mut board = Board::from_fen(fen); // parses piece placement, stops at the first space
+pub fn parse_fen(fen: &str) -> Result<(Board, RtSide, u8), FenParseError> {
+    let fen = &mut Tokenizer::new(fen);
 
-    let mut fields = fen.split_whitespace();
-    let _ = fields.next(); // pieces (already parsed by `Board::from_fen`)
-    let turn = fields.next().unwrap_or("w");
-    let castling = fields.next().unwrap_or("-");
-    let ep = fields.next().unwrap_or("-");
+    // std fen format order
+    let pieces = fen::piece_placement(fen)?;
+    let turn = fen::side_to_move(fen.skip_ws())?;
+    let castling = fen::castling_ability(fen.skip_ws())?;
+    let ep_target_square = fen::ep_target_square(fen.skip_ws())?;
+    // fen order end
 
-    let side = if turn == "w" { Side::White } else { Side::Black };
+    let board = Board {
+        pieces,
+        ep_square: EpCaptureSquare::from((ep_target_square, !turn)),
+        castling,
+    };
 
-    let mut mask = 0u8;
-    for c in castling.chars() {
-        mask |= match c {
-            'K' => 0b1000,
-            'Q' => 0b0100,
-            'k' => 0b0010,
-            'q' => 0b0001,
-            _ => 0,
-        };
-    }
+    let side = RtSide::from(turn);
 
-    if ep != "-" {
-        // FEN records the ep *target*; we store the *capture* square, one step
-        // beyond the target in the opponent's direction.
-        let target = parse_square(ep);
-        let opp_step = if side == Side::White {
-            pawn_utils::single_step(colors::BLACK)
-        } else {
-            pawn_utils::single_step(colors::WHITE)
-        };
-        let capture = pawn_utils::forward(Bitboard::from(target), opp_step).lsb().unwrap();
-        board.ep_square = Some(capture);
-    }
-
-    board.castling = mask;
-
-    (board, side, mask)
+    Ok((board, side, castling.v()))
 }
 
 macro_rules! perft_fen_dispatch {
@@ -1142,8 +1090,8 @@ macro_rules! perft_fen_dispatch {
     (@arm $cell:expr, $token:expr, $depth:expr, $side:expr, $castling:expr, $ep:ty; $(($st:ident, $mask:literal)),* $(,)?) => {{
         match ($side, $castling) {
             $(
-                (Side::White, $mask) => perft(Pos::<turns::White, castling::$st, $ep>::new($cell), $token, $depth),
-                (Side::Black, $mask) => perft(Pos::<turns::Black, castling::$st, $ep>::new($cell), $token, $depth),
+                (RtSide::White, $mask) => perft(Pos::<turns::White, castling::$st, $ep>::new($cell), $token, $depth),
+                (RtSide::Black, $mask) => perft(Pos::<turns::Black, castling::$st, $ep>::new($cell), $token, $depth),
             )*
             _ => unreachable!("invalid castling mask"),
         }
@@ -1152,7 +1100,7 @@ macro_rules! perft_fen_dispatch {
 
 /// Run perft from an arbitrary FEN string.
 pub fn perft_fen(fen: &str, depth: u8) -> u64 {
-    let (board, side, castling) = parse_fen(fen);
+    let (board, side, castling) = parse_fen(fen).expect("Invalid FEN");
     let has_ep = board.ep_square.is_some();
     GhostToken::new(|mut token| {
         let cell = GhostCell::new(board);
