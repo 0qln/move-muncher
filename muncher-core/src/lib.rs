@@ -655,6 +655,11 @@ const fn pin_mask(sq: Square, sq_bb: Bitboard, blockers: Bitboard, king_sq: Squa
     }
 }
 
+/// The batch pawn generator only pays off once the side to move has at least
+/// this many pawns; below it, the per-pawn loop is cheaper (the batch path has a
+/// fixed per-node bitboard overhead). Chosen by benchmarking.
+const PAWN_BATCH_THRESHOLD: u32 = 4;
+
 fn fold_moves<'a, 'id, T: Turn, C: Castling, Ep: EpSquare, B, V>(
     pos: Pos<'a, 'id, T, C, Ep>,
     init: B,
@@ -824,105 +829,150 @@ where
             emit_captures!(from, targets & capture_mask);
         }
 
-        // Pawns. Unpinned pawns (the common case) are generated in bulk with
-        // bitboard shifts; pinned pawns are rare and still need a per-pawn
-        // pin-ray check.
+        // Pawns. With enough pawns, bulk-generate the unpinned ones with
+        // bitboard shifts; below that the fixed shift overhead isn't worth it
+        // and the per-pawn loop is cheaper. En passant is shared (at most two
+        // capturers either way).
         let pawns = s.us[0];
-        let pinned = pawns & s.blockers;
-        let unpinned = pawns & !s.blockers;
-        let promo_pawns = pawns & promo_bb;
-        let non_promo = pawns & !promo_bb;
         let a_file = Bitboard::from(files::A);
         let h_file = Bitboard::from(files::H);
         let west = pawn_utils::capture(us, compass_rose::WEST);
         let east = pawn_utils::capture(us, compass_rose::EAST);
-        let dstep = pawn_utils::double_step(us);
 
-        // Emit one move per destination square, deriving `from` by shifting `to`
-        // back along `dir`.
-        macro_rules! emit_shift {
-            ($flag:ty, $to_bb:expr, $dir:expr) => {
-                for to in $to_bb {
-                    let from = pawn_utils::backward(Bitboard::from(to), $dir).lsb().unwrap();
-                    emit!($flag, from, to);
-                }
-            };
-        }
+        if pawns.pop_cnt() >= PAWN_BATCH_THRESHOLD {
+            let pinned = pawns & s.blockers;
+            let unpinned = pawns & !s.blockers;
+            let promo_pawns = pawns & promo_bb;
+            let non_promo = pawns & !promo_bb;
+            let dstep = pawn_utils::double_step(us);
 
-        // Single pushes (non-promoting).
-        emit_shift!(move_flags::Quiet, pawn_utils::forward(unpinned & non_promo, step) & quiet_mask, step);
-
-        // Single pushes (promoting).
-        for to in pawn_utils::forward(unpinned & promo_pawns, step) & quiet_mask {
-            let from = pawn_utils::backward(Bitboard::from(to), step).lsb().unwrap();
-            emit!(move_flags::PromotionKnight, from, to);
-            emit!(move_flags::PromotionBishop, from, to);
-            emit!(move_flags::PromotionRook, from, to);
-            emit!(move_flags::PromotionQueen, from, to);
-        }
-
-        // Double pushes: the middle square just needs to be empty; the
-        // destination must satisfy the quiet/block mask.
-        let dbl_from = (unpinned & start_bb) & !pawn_utils::backward(s.occ, step);
-        emit_shift!(move_flags::DoublePawnPush, pawn_utils::forward(dbl_from, dstep) & quiet_mask, dstep);
-
-        // Captures (non-promoting): west and east, guarding against file wrap.
-        emit_shift!(move_flags::Capture, pawn_utils::forward((unpinned & non_promo) & !a_file, west) & capture_mask, west);
-        emit_shift!(move_flags::Capture, pawn_utils::forward((unpinned & non_promo) & !h_file, east) & capture_mask, east);
-
-        // Captures (promoting).
-        for to in pawn_utils::forward((unpinned & promo_pawns) & !a_file, west) & capture_mask {
-            let from = pawn_utils::backward(Bitboard::from(to), west).lsb().unwrap();
-            emit!(move_flags::CapturePromotionKnight, from, to);
-            emit!(move_flags::CapturePromotionBishop, from, to);
-            emit!(move_flags::CapturePromotionRook, from, to);
-            emit!(move_flags::CapturePromotionQueen, from, to);
-        }
-        for to in pawn_utils::forward((unpinned & promo_pawns) & !h_file, east) & capture_mask {
-            let from = pawn_utils::backward(Bitboard::from(to), east).lsb().unwrap();
-            emit!(move_flags::CapturePromotionKnight, from, to);
-            emit!(move_flags::CapturePromotionBishop, from, to);
-            emit!(move_flags::CapturePromotionRook, from, to);
-            emit!(move_flags::CapturePromotionQueen, from, to);
-        }
-
-        // Pinned pawns: restrict every move to the pin ray.
-        for from in pinned {
-            let from_bb = Bitboard::from(from);
-            let mask = pin_mask(from, from_bb, s.blockers, s.king_sq);
-            let promo = !(from_bb & promo_bb).is_empty();
-
-            let push = pawn_utils::forward(from_bb, step) & quiet_mask & mask;
-            if let Some(to) = push.lsb() {
-                if promo {
-                    emit!(move_flags::PromotionKnight, from, to);
-                    emit!(move_flags::PromotionBishop, from, to);
-                    emit!(move_flags::PromotionRook, from, to);
-                    emit!(move_flags::PromotionQueen, from, to);
-                } else {
-                    emit!(move_flags::Quiet, from, to);
-                }
+            // Emit one move per destination square, deriving `from` by shifting
+            // `to` back along `dir`.
+            macro_rules! emit_shift {
+                ($flag:ty, $to_bb:expr, $dir:expr) => {
+                    for to in $to_bb {
+                        let from = pawn_utils::backward(Bitboard::from(to), $dir).lsb().unwrap();
+                        emit!($flag, from, to);
+                    }
+                };
             }
 
-            if !(from_bb & start_bb).is_empty() {
-                let middle = pawn_utils::forward(from_bb, step);
-                if (middle & s.occ).is_empty() {
-                    let dbl = pawn_utils::forward(middle, step) & quiet_mask & mask;
-                    if let Some(to) = dbl.lsb() {
-                        emit!(move_flags::DoublePawnPush, from, to);
+            // Single pushes (non-promoting).
+            emit_shift!(move_flags::Quiet, pawn_utils::forward(unpinned & non_promo, step) & quiet_mask, step);
+
+            // Single pushes (promoting).
+            for to in pawn_utils::forward(unpinned & promo_pawns, step) & quiet_mask {
+                let from = pawn_utils::backward(Bitboard::from(to), step).lsb().unwrap();
+                emit!(move_flags::PromotionKnight, from, to);
+                emit!(move_flags::PromotionBishop, from, to);
+                emit!(move_flags::PromotionRook, from, to);
+                emit!(move_flags::PromotionQueen, from, to);
+            }
+
+            // Double pushes: the middle square just needs to be empty; the
+            // destination must satisfy the quiet/block mask.
+            let dbl_from = (unpinned & start_bb) & !pawn_utils::backward(s.occ, step);
+            emit_shift!(move_flags::DoublePawnPush, pawn_utils::forward(dbl_from, dstep) & quiet_mask, dstep);
+
+            // Captures (non-promoting): west and east, guarding against file wrap.
+            emit_shift!(move_flags::Capture, pawn_utils::forward((unpinned & non_promo) & !a_file, west) & capture_mask, west);
+            emit_shift!(move_flags::Capture, pawn_utils::forward((unpinned & non_promo) & !h_file, east) & capture_mask, east);
+
+            // Captures (promoting).
+            for to in pawn_utils::forward((unpinned & promo_pawns) & !a_file, west) & capture_mask {
+                let from = pawn_utils::backward(Bitboard::from(to), west).lsb().unwrap();
+                emit!(move_flags::CapturePromotionKnight, from, to);
+                emit!(move_flags::CapturePromotionBishop, from, to);
+                emit!(move_flags::CapturePromotionRook, from, to);
+                emit!(move_flags::CapturePromotionQueen, from, to);
+            }
+            for to in pawn_utils::forward((unpinned & promo_pawns) & !h_file, east) & capture_mask {
+                let from = pawn_utils::backward(Bitboard::from(to), east).lsb().unwrap();
+                emit!(move_flags::CapturePromotionKnight, from, to);
+                emit!(move_flags::CapturePromotionBishop, from, to);
+                emit!(move_flags::CapturePromotionRook, from, to);
+                emit!(move_flags::CapturePromotionQueen, from, to);
+            }
+
+            // Pinned pawns: restrict every move to the pin ray.
+            for from in pinned {
+                let from_bb = Bitboard::from(from);
+                let mask = pin_mask(from, from_bb, s.blockers, s.king_sq);
+                let promo = !(from_bb & promo_bb).is_empty();
+
+                let push = pawn_utils::forward(from_bb, step) & quiet_mask & mask;
+                if let Some(to) = push.lsb() {
+                    if promo {
+                        emit!(move_flags::PromotionKnight, from, to);
+                        emit!(move_flags::PromotionBishop, from, to);
+                        emit!(move_flags::PromotionRook, from, to);
+                        emit!(move_flags::PromotionQueen, from, to);
+                    } else {
+                        emit!(move_flags::Quiet, from, to);
+                    }
+                }
+
+                if !(from_bb & start_bb).is_empty() {
+                    let middle = pawn_utils::forward(from_bb, step);
+                    if (middle & s.occ).is_empty() {
+                        let dbl = pawn_utils::forward(middle, step) & quiet_mask & mask;
+                        if let Some(to) = dbl.lsb() {
+                            emit!(move_flags::DoublePawnPush, from, to);
+                        }
+                    }
+                }
+
+                let mut caps = pawn::lookup_attacks(from, us) & capture_mask & mask;
+                while let Some(to) = caps.pop_lsb() {
+                    if promo {
+                        emit!(move_flags::CapturePromotionKnight, from, to);
+                        emit!(move_flags::CapturePromotionBishop, from, to);
+                        emit!(move_flags::CapturePromotionRook, from, to);
+                        emit!(move_flags::CapturePromotionQueen, from, to);
+                    } else {
+                        emit!(move_flags::Capture, from, to);
                     }
                 }
             }
+        } else {
+            // Few pawns: a per-pawn loop avoids the batch path's fixed overhead.
+            for from in pawns {
+                let from_bb = Bitboard::from(from);
+                let mask = pin_mask(from, from_bb, s.blockers, s.king_sq);
+                let promo = !(from_bb & promo_bb).is_empty();
 
-            let mut caps = pawn::lookup_attacks(from, us) & capture_mask & mask;
-            while let Some(to) = caps.pop_lsb() {
-                if promo {
-                    emit!(move_flags::CapturePromotionKnight, from, to);
-                    emit!(move_flags::CapturePromotionBishop, from, to);
-                    emit!(move_flags::CapturePromotionRook, from, to);
-                    emit!(move_flags::CapturePromotionQueen, from, to);
-                } else {
-                    emit!(move_flags::Capture, from, to);
+                let push = pawn_utils::forward(from_bb, step) & quiet_mask & mask;
+                if let Some(to) = push.lsb() {
+                    if promo {
+                        emit!(move_flags::PromotionKnight, from, to);
+                        emit!(move_flags::PromotionBishop, from, to);
+                        emit!(move_flags::PromotionRook, from, to);
+                        emit!(move_flags::PromotionQueen, from, to);
+                    } else {
+                        emit!(move_flags::Quiet, from, to);
+                    }
+                }
+
+                if !(from_bb & start_bb).is_empty() {
+                    let middle = pawn_utils::forward(from_bb, step);
+                    if (middle & s.occ).is_empty() {
+                        let dbl = pawn_utils::forward(middle, step) & quiet_mask & mask;
+                        if let Some(to) = dbl.lsb() {
+                            emit!(move_flags::DoublePawnPush, from, to);
+                        }
+                    }
+                }
+
+                let mut caps = pawn::lookup_attacks(from, us) & capture_mask & mask;
+                while let Some(to) = caps.pop_lsb() {
+                    if promo {
+                        emit!(move_flags::CapturePromotionKnight, from, to);
+                        emit!(move_flags::CapturePromotionBishop, from, to);
+                        emit!(move_flags::CapturePromotionRook, from, to);
+                        emit!(move_flags::CapturePromotionQueen, from, to);
+                    } else {
+                        emit!(move_flags::Capture, from, to);
+                    }
                 }
             }
         }
