@@ -3817,6 +3817,7 @@ dependencies = [
  "criterion",
  "engine",
  "ghost-cell",
+ "static_assertions",
 ]
 
 [[package]]
