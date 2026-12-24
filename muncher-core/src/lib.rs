@@ -8,10 +8,10 @@
 use engine::core::{
     bitboard::Bitboard,
     color::{Color, colors},
-    coordinates::{EpCaptureSquare, Square, castling as castling_utils, compass_rose, files, pawn_utils},
+    coordinates::{EpCaptureSquare, EpTargetSquare, Square, castling as castling_utils, compass_rose, files, pawn_utils},
     move_iter::{bishop, king, knight, pawn, rook, sliding_piece::SlidingAttacks},
     piece::{Piece, piece_type},
-    position::{FenParseError, PieceInfo, fen},
+    position::{FenExport, FenImport, FenParseError, FenParts, FenSource, PieceInfo},
 };
 use engine::core::{castling::castling_sides::*, color::colors::*};
 use engine::uci::tokens::Tokenizer;
@@ -236,42 +236,22 @@ impl Board {
         self.castling.apply_mask(RtCastling::get_mask(to));
     }
 
-    // todo: use nephrid::engine's FenExport interface
-    pub fn to_fen(&self) -> String {
-        let mut out = String::new();
-        for rank in (0..8i32).rev() {
-            let mut empty = 0;
-            for file in 0..8i32 {
-                let sq = unsafe { Square::from_v((rank * 8 + file) as u8) };
-                let piece = self.pieces.get_piece(sq);
-                if piece == Piece::default() {
-                    empty += 1;
-                } else {
-                    if empty > 0 {
-                        out.push_str(&empty.to_string());
-                        empty = 0;
-                    }
-                    let c = match piece.piece_type() {
-                        piece_type::PAWN => 'p',
-                        piece_type::KNIGHT => 'n',
-                        piece_type::BISHOP => 'b',
-                        piece_type::ROOK => 'r',
-                        piece_type::QUEEN => 'q',
-                        piece_type::KING => 'k',
-                        _ => '?',
-                    };
-                    out.push(if piece.color() == colors::WHITE { c.to_ascii_uppercase() } else { c });
-                }
-            }
-            if empty > 0 {
-                out.push_str(&empty.to_string());
-            }
-            if rank > 0 {
-                out.push('/');
-            }
-        }
-        out
+    /// Debug FEN. `turn` is passed in because it lives in `Pos`'s type, not in
+    /// `Board`. Clocks aren't tracked, so they print as `0 1`.
+    pub fn to_fen(&self, turn: RtTurn) -> String {
+        FenExport(&BoardFen(self, turn)).to_string()
     }
+}
+
+/// Adapter giving `Board` + the type-level turn the shape `FenExport` wants.
+struct BoardFen<'a>(&'a Board, RtTurn);
+
+impl FenSource for BoardFen<'_> {
+    fn pieces(&self) -> &PieceInfo { &self.0.pieces }
+    fn turn(&self) -> RtTurn { self.1 }
+    fn castling(&self) -> RtCastling { self.0.castling }
+    // the stored color is that of the pawn being captured, i.e. the side not to move
+    fn ep_target(&self) -> EpTargetSquare { EpTargetSquare::from((self.0.ep_square, !self.1)) }
 }
 
 impl Default for Board {
@@ -657,7 +637,7 @@ where
 
         let king_sq = us_pieces[5]
             .lsb()
-            .unwrap_or_else(|| panic!("no king for side to move ({us}); FEN: {}", board.to_fen()));
+            .unwrap_or_else(|| panic!("no king for side to move ({us}); FEN: {}", board.to_fen(us)));
         let checkers = attackers_to(king_sq, occ, !us, &enemy);
 
         // X-ray blockers (pinned pieces).
@@ -1059,18 +1039,11 @@ const impl From<RtTurn> for RtSide {
 
 /// Parse a FEN into a board, the side to move, and the castling-rights bitmask.
 pub fn parse_fen(fen: &str) -> Result<(Board, RtSide, u8), FenParseError> {
-    let fen = &mut Tokenizer::new(fen);
-
-    // std fen format order
-    let pieces = fen::piece_placement(fen)?;
-    let turn = fen::side_to_move(fen.skip_ws())?;
-    let castling = fen::castling_ability(fen.skip_ws())?;
-    let ep_target_square = fen::ep_target_square(fen.skip_ws())?;
-    // fen order end
+    let FenParts { pieces, turn, castling, ep_target, .. } = FenImport(&mut Tokenizer::new(fen)).parts()?;
 
     let board = Board {
         pieces,
-        ep_square: EpCaptureSquare::from((ep_target_square, !turn)),
+        ep_square: EpCaptureSquare::from((ep_target, !turn)),
         castling,
     };
 
@@ -1115,6 +1088,19 @@ pub fn perft_fen(fen: &str, depth: u8) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn to_fen_round_trips() {
+        for fen in [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R b KQkq - 0 1",
+            "rnbqkbnr/pppp1ppp/8/8/4Pp2/8/PPPP2PP/RNBQKBNR b KQkq e3 0 1",
+        ] {
+            let (board, side, _) = parse_fen(fen).unwrap();
+            let turn = if side == RtSide::White { colors::WHITE } else { colors::BLACK };
+            assert_eq!(board.to_fen(turn), fen);
+        }
+    }
 
     fn assert_perft(fen: &str, depth: u8, expected: u64) {
         assert_eq!(perft_fen(fen, depth), expected, "perft({depth}) mismatch for {fen}");
