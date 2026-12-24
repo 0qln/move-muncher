@@ -207,7 +207,7 @@ impl Board {
         self.pieces.put_piece(sq, piece, &mut ());
     }
 
-    fn begin_move(&mut self, captured: Option<(Square, Piece)>, from: Square, _us: Color) -> Undo {
+    fn begin_move(&mut self, captured: Option<(Square, Piece)>, from: Square, us: Color) -> Undo {
         let prev_ep = self.ep_square;
         let prev_castling = self.castling;
         self.ep_square = EpCaptureSquare::none();
@@ -215,7 +215,7 @@ impl Board {
         // A king or rook leaving its home square forfeits the matching rights.
         // (Captured home rooks are handled by the capture flags /
         // `forfeit_captured_rook`.)
-        self.castling.apply_mask(RtCastling::get_mask(from));
+        self.castling.forfeit_on_leave(from, us);
 
         Undo {
             captured,
@@ -232,8 +232,8 @@ impl Board {
     /// Capturing an enemy rook on its home square forfeits that side's castling
     /// right. Promotion captures are the only captures that still need this
     /// runtime check: a pawn landing on the back rank may take a home rook.
-    fn forfeit_captured_rook(&mut self, to: Square, _us: Color) {
-        self.castling.apply_mask(RtCastling::get_mask(to));
+    fn forfeit_captured_rook(&mut self, to: Square, us: Color) {
+        self.castling.forfeit_on_rook_captured(to, !us);
     }
 
     /// Debug FEN. `turn` is passed in because it lives in `Pos`'s type, not in
