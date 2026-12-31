@@ -561,6 +561,20 @@ pub fn perft<'a, 'id, T: Turn, C: Castling, Ep: EpSquare>(pos: Pos<'a, 'id, T, C
         }
     }
 
+    // Bulk counting: at the last ply every generated move is legal, so count
+    // them instead of making and unmaking each leaf.
+    struct LeafCounter;
+
+    impl<'id> MoveVisitor<'id, u64> for LeafCounter {
+        fn invoke<M: Move>(&mut self, count: u64, _m: M, _token: &mut GhostToken<'id>) -> u64 {
+            count + 1
+        }
+    }
+
+    if depth == 1 {
+        return fold_moves(pos, 0, LeafCounter, token);
+    }
+
     fold_moves(pos, 0, Counter { pos, depth }, token)
 }
 
