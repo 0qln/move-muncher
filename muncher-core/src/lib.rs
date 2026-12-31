@@ -540,6 +540,17 @@ impl<'a, 'id, T: Turn, C: Castling, Ep: EpSquare> Pos<'a, 'id, T, C, Ep> {
 
 trait MoveVisitor<'id, B> {
     fn invoke<M: Move>(&mut self, acc: B, m: M, token: &mut GhostToken<'id>) -> B;
+
+    /// Visitors that only count moves set this, and `fold_moves` then adds
+    /// whole target sets with one popcount instead of looping over their bits.
+    /// The loop exits are the main source of branch mispredictions, and the
+    /// const lets the compiler drop whichever path a visitor doesn't use.
+    const BULK: bool = false;
+
+    /// Adds `n` moves at once. Only called when `BULK` is true.
+    fn add_count(&mut self, _acc: B, _n: u32) -> B {
+        unreachable!("add_count called on a visitor without BULK")
+    }
 }
 
 pub fn perft<'a, 'id, T: Turn, C: Castling, Ep: EpSquare>(pos: Pos<'a, 'id, T, C, Ep>, token: &mut GhostToken<'id>, depth: u8) -> u64 {
@@ -568,6 +579,12 @@ pub fn perft<'a, 'id, T: Turn, C: Castling, Ep: EpSquare>(pos: Pos<'a, 'id, T, C
     impl<'id> MoveVisitor<'id, u64> for LeafCounter {
         fn invoke<M: Move>(&mut self, count: u64, _m: M, _token: &mut GhostToken<'id>) -> u64 {
             count + 1
+        }
+
+        const BULK: bool = true;
+
+        fn add_count(&mut self, count: u64, n: u32) -> u64 {
+            count + n as u64
         }
     }
 
@@ -718,21 +735,38 @@ where
         };
     }
 
+    // Emit one move (`$per` moves, for promotions) per square of `$set`, or
+    // for a BULK visitor add them all with one popcount.
+    macro_rules! for_each_or_count {
+        ($set:expr, $per:expr, $to:ident => $body:block) => {{
+            let set = $set;
+            if V::BULK {
+                acc = visitor.add_count(acc, set.pop_cnt() * $per);
+            } else {
+                for $to in set $body
+            }
+        }};
+    }
+
     // Emit captures, routing home-rook captures to their dedicated flags.
     macro_rules! emit_captures {
         ($from:expr, $captures:expr) => {{
             let caps = $captures;
-            let q = caps & rook_q_bb;
-            let k = caps & rook_k_bb;
-            let plain = caps & !(rook_q_bb | rook_k_bb);
-            for t in plain {
-                emit!(move_flags::Capture, $from, t);
-            }
-            for t in q {
-                emit!(move_flags::CaptureRookQueenside, $from, t);
-            }
-            for t in k {
-                emit!(move_flags::CaptureRookKingside, $from, t);
+            if V::BULK {
+                acc = visitor.add_count(acc, caps.pop_cnt());
+            } else {
+                let q = caps & rook_q_bb;
+                let k = caps & rook_k_bb;
+                let plain = caps & !(rook_q_bb | rook_k_bb);
+                for t in plain {
+                    emit!(move_flags::Capture, $from, t);
+                }
+                for t in q {
+                    emit!(move_flags::CaptureRookQueenside, $from, t);
+                }
+                for t in k {
+                    emit!(move_flags::CaptureRookKingside, $from, t);
+                }
             }
         }};
     }
@@ -747,9 +781,9 @@ where
             let targets = knight::lookup_attacks(from) & mask;
 
             let quiets = targets & quiet_mask;
-            for to in quiets {
+            for_each_or_count!(quiets, 1, to => {
                 emit!(move_flags::Quiet, from, to);
-            }
+            });
 
             emit_captures!(from, targets & capture_mask);
         }
@@ -763,9 +797,9 @@ where
             let targets = rook::Rook::lookup_attacks(from, s.occ) & mask;
 
             let quiets = targets & quiet_mask;
-            for to in quiets {
+            for_each_or_count!(quiets, 1, to => {
                 emit!(move_flags::Quiet, from, to);
-            }
+            });
 
             emit_captures!(from, targets & capture_mask);
         }
@@ -778,9 +812,9 @@ where
             let targets = bishop::Bishop::lookup_attacks(from, s.occ) & mask;
 
             let quiets = targets & quiet_mask;
-            for to in quiets {
+            for_each_or_count!(quiets, 1, to => {
                 emit!(move_flags::Quiet, from, to);
-            }
+            });
 
             emit_captures!(from, targets & capture_mask);
         }
@@ -806,10 +840,10 @@ where
             // `to` back along `dir`.
             macro_rules! emit_shift {
                 ($flag:ty, $to_bb:expr, $dir:expr) => {
-                    for to in $to_bb {
+                    for_each_or_count!($to_bb, 1, to => {
                         let from = pawn_utils::backward(Bitboard::from(to), $dir).lsb().unwrap();
                         emit!($flag, from, to);
-                    }
+                    });
                 };
             }
 
@@ -817,13 +851,13 @@ where
             emit_shift!(move_flags::Quiet, pawn_utils::forward(unpinned & non_promo, step) & quiet_mask, step);
 
             // Single pushes (promoting).
-            for to in pawn_utils::forward(unpinned & promo_pawns, step) & quiet_mask {
+            for_each_or_count!(pawn_utils::forward(unpinned & promo_pawns, step) & quiet_mask, 4, to => {
                 let from = pawn_utils::backward(Bitboard::from(to), step).lsb().unwrap();
                 emit!(move_flags::PromotionKnight, from, to);
                 emit!(move_flags::PromotionBishop, from, to);
                 emit!(move_flags::PromotionRook, from, to);
                 emit!(move_flags::PromotionQueen, from, to);
-            }
+            });
 
             // Double pushes: the middle square just needs to be empty; the
             // destination must satisfy the quiet/block mask.
@@ -843,20 +877,20 @@ where
             );
 
             // Captures (promoting).
-            for to in pawn_utils::forward((unpinned & promo_pawns) & !a_file, west) & capture_mask {
+            for_each_or_count!(pawn_utils::forward((unpinned & promo_pawns) & !a_file, west) & capture_mask, 4, to => {
                 let from = pawn_utils::backward(Bitboard::from(to), west).lsb().unwrap();
                 emit!(move_flags::CapturePromotionKnight, from, to);
                 emit!(move_flags::CapturePromotionBishop, from, to);
                 emit!(move_flags::CapturePromotionRook, from, to);
                 emit!(move_flags::CapturePromotionQueen, from, to);
-            }
-            for to in pawn_utils::forward((unpinned & promo_pawns) & !h_file, east) & capture_mask {
+            });
+            for_each_or_count!(pawn_utils::forward((unpinned & promo_pawns) & !h_file, east) & capture_mask, 4, to => {
                 let from = pawn_utils::backward(Bitboard::from(to), east).lsb().unwrap();
                 emit!(move_flags::CapturePromotionKnight, from, to);
                 emit!(move_flags::CapturePromotionBishop, from, to);
                 emit!(move_flags::CapturePromotionRook, from, to);
                 emit!(move_flags::CapturePromotionQueen, from, to);
-            }
+            });
 
             // Pinned pawns: restrict every move to the pin ray.
             for from in pinned {
@@ -886,8 +920,8 @@ where
                     }
                 }
 
-                let mut caps = pawn::lookup_attacks(from, us) & capture_mask & mask;
-                while let Some(to) = caps.pop_lsb() {
+                let caps = pawn::lookup_attacks(from, us) & capture_mask & mask;
+                for_each_or_count!(caps, if promo { 4 } else { 1 }, to => {
                     if promo {
                         emit!(move_flags::CapturePromotionKnight, from, to);
                         emit!(move_flags::CapturePromotionBishop, from, to);
@@ -896,7 +930,7 @@ where
                     } else {
                         emit!(move_flags::Capture, from, to);
                     }
-                }
+                });
             }
         } else {
             // Few pawns: a per-pawn loop avoids the batch path's fixed overhead.
@@ -927,8 +961,8 @@ where
                     }
                 }
 
-                let mut caps = pawn::lookup_attacks(from, us) & capture_mask & mask;
-                while let Some(to) = caps.pop_lsb() {
+                let caps = pawn::lookup_attacks(from, us) & capture_mask & mask;
+                for_each_or_count!(caps, if promo { 4 } else { 1 }, to => {
                     if promo {
                         emit!(move_flags::CapturePromotionKnight, from, to);
                         emit!(move_flags::CapturePromotionBishop, from, to);
@@ -937,7 +971,7 @@ where
                     } else {
                         emit!(move_flags::Capture, from, to);
                     }
-                }
+                });
             }
         }
 
