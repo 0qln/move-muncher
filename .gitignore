@@ -1,2 +1,4 @@
 .direnv
 /target
+/perf.data
+/flamegraph.svg

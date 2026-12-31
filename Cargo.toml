@@ -1,3 +1,20 @@
 [workspace]
 resolver = "3"
 members = ["muncher","muncher-core"]
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+lto = "fat"
+strip = "symbols"
+
+[profile.bench]
+inherits = "release"
+strip = "none"
+
+[profile.profiling]
+inherits = "release"
+strip = "none"
+debug = true
+debug-assertions = false
+overflow-checks = false
