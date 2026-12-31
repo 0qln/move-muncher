@@ -71,8 +71,8 @@ pub const trait Castling {
     fn has_w_k() -> bool { Self::RIGHTS.is_true(KING_SIDE, WHITE) }
     fn has_b_k() -> bool { Self::RIGHTS.is_true(KING_SIDE, BLACK) }
     fn has_any() -> bool { Self::RIGHTS.is_empty() }
-    fn has_w() -> bool { Self::RIGHTS.v() & castling::PAT_WHITE != 0 }
-    fn has_b() -> bool { Self::RIGHTS.v() & castling::PAT_BLACK != 0 }
+    fn has_w() -> bool { Self::RIGHTS.v() & RtCastling::PAT_WHITE != 0 }
+    fn has_b() -> bool { Self::RIGHTS.v() & RtCastling::PAT_BLACK != 0 }
     fn has_color<T: Turn>() -> bool {
         if T::COLOR == WHITE { Self::has_w() } else { Self::has_b() }
     }
@@ -88,20 +88,13 @@ pub mod castling {
 
     use super::*;
 
-    pub const PAT_WHITE: u8 = PAT_WHITE_KING | PAT_WHITE_QUEEN;
-    pub const PAT_BLACK: u8 = PAT_BLACK_KING | PAT_BLACK_QUEEN;
-    pub const PAT_WHITE_QUEEN: u8 = RtCastling::pattern(QUEEN_SIDE, WHITE);
-    pub const PAT_BLACK_QUEEN: u8 = RtCastling::pattern(QUEEN_SIDE, BLACK);
-    pub const PAT_WHITE_KING: u8 = RtCastling::pattern(KING_SIDE, WHITE);
-    pub const PAT_BLACK_KING: u8 = RtCastling::pattern(KING_SIDE, BLACK);
-
     // The `Castling` type table below hard-codes this bit layout; fail the
     // build if nephrid's `CastlingRights` ever changes it.
     use static_assertions::const_assert_eq;
-    const_assert_eq!(PAT_WHITE_QUEEN, 0b0001);
-    const_assert_eq!(PAT_BLACK_QUEEN, 0b0010);
-    const_assert_eq!(PAT_WHITE_KING, 0b0100);
-    const_assert_eq!(PAT_BLACK_KING, 0b1000);
+    const_assert_eq!(RtCastling::PAT_WHITE_QUEEN, 0b0001);
+    const_assert_eq!(RtCastling::PAT_BLACK_QUEEN, 0b0010);
+    const_assert_eq!(RtCastling::PAT_WHITE_KING, 0b0100);
+    const_assert_eq!(RtCastling::PAT_BLACK_KING, 0b1000);
 
     macro_rules! impl_castling_states {
         ($( ($st:ident, $t1000:ident, $t0100:ident, $t0010:ident, $t0001:ident, $rights:literal) ),* $(,)?) => {
