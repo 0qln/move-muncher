@@ -248,11 +248,19 @@ impl Board {
 struct BoardFen<'a>(&'a Board, RtTurn);
 
 impl FenSource for BoardFen<'_> {
-    fn pieces(&self) -> &PieceInfo { &self.0.pieces }
-    fn turn(&self) -> RtTurn { self.1 }
-    fn castling(&self) -> RtCastling { self.0.castling }
+    fn pieces(&self) -> &PieceInfo {
+        &self.0.pieces
+    }
+    fn turn(&self) -> RtTurn {
+        self.1
+    }
+    fn castling(&self) -> RtCastling {
+        self.0.castling
+    }
     // the stored color is that of the pawn being captured, i.e. the side not to move
-    fn ep_target(&self) -> EpTargetSquare { EpTargetSquare::from((self.0.ep_square, !self.1)) }
+    fn ep_target(&self) -> EpTargetSquare {
+        EpTargetSquare::from((self.0.ep_square, !self.1))
+    }
 }
 
 impl Default for Board {
@@ -1039,10 +1047,7 @@ where
         let rank = castling_utils::castling_rank(us);
         let home_king = Square::from((files::E, rank));
         let occ_no_king = s.occ & !Bitboard::from(s.king_sq);
-        if s.castling.is_true(KING_SIDE, us)
-            && s.king_sq == home_king
-            && !(s.us[3] & Bitboard::from(Square::from((files::H, rank)))).is_empty()
-        {
+        if s.castling.is_true(KING_SIDE, us) && s.king_sq == home_king && !(s.us[3] & Bitboard::from(Square::from((files::H, rank)))).is_empty() {
             let f = Square::from((files::F, rank));
             let g = Square::from((files::G, rank));
             let path = Bitboard::from(f) | Bitboard::from(g);
@@ -1053,10 +1058,7 @@ where
                 emit!(move_flags::KingCastle, s.king_sq, g);
             }
         }
-        if s.castling.is_true(QUEEN_SIDE, us)
-            && s.king_sq == home_king
-            && !(s.us[3] & Bitboard::from(Square::from((files::A, rank)))).is_empty()
-        {
+        if s.castling.is_true(QUEEN_SIDE, us) && s.king_sq == home_king && !(s.us[3] & Bitboard::from(Square::from((files::A, rank)))).is_empty() {
             let d = Square::from((files::D, rank));
             let c = Square::from((files::C, rank));
             let b = Square::from((files::B, rank));
@@ -1088,7 +1090,13 @@ const impl From<RtTurn> for RtSide {
 
 /// Parse a FEN into a board, the side to move, and the castling-rights bitmask.
 pub fn parse_fen(fen: &str) -> Result<(Board, RtSide, u8), FenParseError> {
-    let FenParts { pieces, turn, castling, ep_target, .. } = FenImport(&mut Tokenizer::new(fen)).parts()?;
+    let FenParts {
+        pieces,
+        turn,
+        castling,
+        ep_target,
+        ..
+    } = FenImport(&mut Tokenizer::new(fen)).parts()?;
 
     let board = Board {
         pieces,
