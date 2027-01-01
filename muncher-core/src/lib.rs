@@ -85,6 +85,9 @@ pub const trait Castling {
 
     /// The next castling state after a move M is played.
     type Next<M: Move, T: Turn>: Castling;
+
+    /// This state with only `T`'s own rights left.
+    type OnlyOf<T: Turn>: Castling;
 }
 
 pub mod castling {
@@ -112,6 +115,7 @@ pub mod castling {
                     type Take_K<T: Turn> = <T as Turn>::Castling_TakeK<Self>;
                     type Take_Q<T: Turn> = <T as Turn>::Castling_TakeQ<Self>;
                     type Next<M: Move, T: Turn> = <M::Flag as MoveFlag>::ApplyCastling<Self, T>;
+                    type OnlyOf<T: Turn> = <<Self as Castling>::Take_K<T::Next> as Castling>::Take_Q<T::Next>;
                 }
             )*
         };
@@ -687,6 +691,19 @@ impl<'a, 'id, T, C, Ep> Pos<'a, 'id, T, C, Ep> {
 }
 
 impl<'a, 'id, T: Turn, C: Castling, Ep: EpSquare> Pos<'a, 'id, T, C, Ep> {
+    /// The same position with the opponent's castling rights dropped from the
+    /// type. Only for code that doesn't make moves (the leaf counter), which
+    /// can't tell the difference: it halves the castling bits its copies are
+    /// compiled for, so 4 copies per side and `Ep` instead of 16.
+    fn without_their_castling(self) -> Pos<'a, 'id, T, C::OnlyOf<T>, Ep> {
+        Pos {
+            _turn: PhantomData,
+            _castling: PhantomData,
+            _ep_square: PhantomData,
+            board: self.board,
+        }
+    }
+
     fn make_move<M: Move>(
         &self,
         m: M,
@@ -762,8 +779,16 @@ pub fn perft<'a, 'id, T: Turn, C: Castling, Ep: EpSquare>(pos: Pos<'a, 'id, T, C
         }
     }
 
+    // Not inlined, so the few leaf copies are shared by every `perft` copy
+    // instead of one inlined into each (the leaves are most of the time, and
+    // those copies crowd the instruction cache).
+    #[inline(never)]
+    fn count_leaves<'a, 'id, T: Turn, C: Castling, Ep: EpSquare>(pos: Pos<'a, 'id, T, C, Ep>, token: &mut GhostToken<'id>) -> u64 {
+        fold_moves(pos, 0, LeafCounter, token)
+    }
+
     if depth == 1 {
-        return fold_moves(pos, 0, LeafCounter, token);
+        return count_leaves(pos.without_their_castling(), token);
     }
 
     fold_moves(pos, 0, Counter { pos, depth }, token)
