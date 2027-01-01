@@ -18,8 +18,9 @@ solution over a runtime branch in the hot path.
 - `muncher/` — thin CLI (`cargo run -p muncher --release -- --depth N --fen "..."`).
 - `muncher-core/` — the move generator (lib `muncher_core`), plus `benches/perft.rs`.
 - `~/repos/nephrid` — the **reference engine**. `muncher-core` depends on its
-  `engine` crate for primitives (`Bitboard`, `Square`, `PieceInfo`, magic
-  bitboards, attack lookups) but has its own movegen + make/unmake. Treat nephrid
+  `engine` crate for primitives (`Bitboard`, `Square`, magic bitboards, attack
+  lookups, FEN parsing via `PieceInfo`) but has its own board, movegen and
+  make/unmake. Treat nephrid
   as the correctness oracle and the benchmark reference.
 
 ## Core design
@@ -33,17 +34,25 @@ en-passant availability are phantom type parameters, not runtime fields.
 - `Castling` = 16 states (`castling::_0000 .. _1111`), one per rights bitmask
 - `EpSquare` = `ep_squares::None | ep_squares::Some`
 
-Only what the type can't encode is runtime. `Board` holds `pieces: PieceInfo`
-and the en-passant square; castling rights exist only in `C`.
+Only what the type can't encode is runtime. `Board` holds one bitboard per
+color and piece type, the two color occupancies and the en-passant square;
+castling rights exist only in `C`. nephrid's `PieceInfo` is only used at the
+edges (FEN parsing and export), never in the hot path.
 
 ### Moves and make/unmake
 
-A move is `MoveValue<F>` where `F: MoveFlag` is a ZST. Each flag
-(`Quiet`, `Capture`, `DoublePawnPush`, `EnPassant`, `Promotion*`,
-`CapturePromotion*`, `KingCastle`, `QueenCastle`) knows:
+A move is `MoveValue<F>` where `F: MoveFlag` is a ZST. The flags that move a
+piece carry its type as a `PieceKind` ZST (`Quiet<P>`, `Capture<P>`,
+`CaptureRook*<P>`, `Promotion<P>`, `CapturePromotion<P>`; plus
+`DoublePawnPush`, `EnPassant`, `KingCastle`, `QueenCastle`). Each flag knows:
 
-- how to `make`/`unmake` the board;
+- how to `make`/`unmake` the board in place: XORs on the piece boards it
+  names, which unmake repeats. A capture records the captured piece's type
+  (found by testing the enemy boards) so unmake can put it back;
 - how to transform the type-level state (`ApplyCastling<C, T>`, `ApplyEp`).
+
+So every emit site must name the moving piece's type; the slider loops are
+split into rooks, bishops and queens for that.
 
 Wrapper flags add a castling transition on top of the wrapped flag's board
 update: `KingMove<F>`, `RookLeavesK<F>`/`RookLeavesQ<F>` (a rook leaving its

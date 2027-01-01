@@ -11,7 +11,7 @@ use engine::core::{
     color::{Color, colors},
     coordinates::{CompassRose, EpCaptureSquare, EpTargetSquare, Square, castling as castling_utils, compass_rose, files, pawn_utils},
     move_iter::{bishop, king, knight, pawn, rook, sliding_piece::SlidingAttacks},
-    piece::{Piece, piece_type},
+    piece::{Piece, PieceType, piece_type},
     position::{FenExport, FenImport, FenParseError, FenParts, FenSource, PieceInfo},
 };
 use engine::core::{castling::castling_sides::*, color::colors::*};
@@ -187,11 +187,36 @@ impl<F: MoveFlag> Move for MoveValue<F> {
     }
 }
 
-/// The board: piece placement (`PieceInfo`) plus the runtime en-passant square.
-/// Turn, castling rights and en-passant availability live in the type
-/// parameters of `Pos`; only the en-passant *square* is runtime.
+/// Indices into `Board::pieces[color]`.
+mod pt {
+    pub const PAWN: usize = 0;
+    pub const KNIGHT: usize = 1;
+    pub const BISHOP: usize = 2;
+    pub const ROOK: usize = 3;
+    pub const QUEEN: usize = 4;
+    pub const KING: usize = 5;
+}
+
+/// nephrid's piece type for each `pt` index.
+const PIECE_TYPES: [PieceType; 6] = [
+    piece_type::PAWN,
+    piece_type::KNIGHT,
+    piece_type::BISHOP,
+    piece_type::ROOK,
+    piece_type::QUEEN,
+    piece_type::KING,
+];
+
+/// The board: one bitboard per color and piece type, the two color
+/// occupancies, and the runtime en-passant square. Turn, castling rights and
+/// en-passant availability live in `Pos`'s type parameters. Moves are made in
+/// place: knowing the moved piece's type at compile time makes a move a few
+/// XORs on known bitboards, which unmake repeats to undo it. There is no
+/// square-by-square piece array to maintain.
+#[derive(Clone, Copy)]
 pub struct Board {
-    pieces: PieceInfo,
+    pieces: [[Bitboard; 6]; 2],
+    colors: [Bitboard; 2],
     ep_square: EpCaptureSquare,
 }
 
@@ -201,26 +226,69 @@ pub struct Undo {
     prev_ep: EpCaptureSquare,
 }
 
-/// A capture's undo also holds the captured piece. Only capture flags produce
-/// one, so unmake never has to ask whether something was captured. The square
-/// follows from the move (`to`, or behind it for en passant) and isn't stored.
+/// A capture's undo also holds the captured piece's type. Only capture flags
+/// produce one, so unmake never has to ask whether something was captured. The
+/// square follows from the move (`to`, or behind it for en passant).
 #[derive(Clone, Copy)]
 pub struct CaptureUndo {
     base: Undo,
-    captured: Piece,
+    captured: usize,
+}
+
+const fn xor(a: Bitboard, b: Bitboard) -> Bitboard {
+    Bitboard { v: a.v ^ b.v }
 }
 
 impl Board {
-    fn move_piece(&mut self, from: Square, to: Square) {
-        self.pieces.move_piece(from, to, &mut ());
-    }
-    fn remove_piece(&mut self, sq: Square) -> Piece {
-        self.pieces.remove_piece(sq, &mut ())
-    }
-    fn put_piece(&mut self, sq: Square, piece: Piece) {
-        self.pieces.put_piece(sq, piece, &mut ());
+    fn from_piece_info(info: &PieceInfo, ep_square: EpCaptureSquare) -> Board {
+        let side = |color: Color| PIECE_TYPES.map(|t| info.get_bitboard(t, color));
+        Board {
+            pieces: [side(WHITE), side(BLACK)],
+            colors: [info.get_color_bb(WHITE), info.get_color_bb(BLACK)],
+            ep_square,
+        }
     }
 
+    fn to_piece_info(self) -> PieceInfo {
+        let mut info = PieceInfo::default();
+        for color in [WHITE, BLACK] {
+            for (i, t) in PIECE_TYPES.into_iter().enumerate() {
+                for sq in self.pieces[color.index()][i] {
+                    info.put_piece(sq, Piece::from((color, t)), &mut ());
+                }
+            }
+        }
+        info
+    }
+
+    fn occupancy(&self) -> Bitboard {
+        self.colors[0] | self.colors[1]
+    }
+
+    /// Flips `squares` in `color`'s piece board `pt` and its color board.
+    /// Flipping the same squares again undoes it, which is all unmake does.
+    #[inline(always)]
+    fn toggle(&mut self, color: Color, pt: usize, squares: Bitboard) {
+        self.pieces[color.index()][pt] = xor(self.pieces[color.index()][pt], squares);
+        self.colors[color.index()] = xor(self.colors[color.index()], squares);
+    }
+
+    /// The type of `color`'s piece on `sq`. Only for captures: make records it
+    /// so unmake can put the piece back.
+    #[inline(always)]
+    fn piece_type_at(&self, color: Color, sq: Square) -> usize {
+        let bb = Bitboard::from(sq);
+        // A king is never captured, so the search stops at the queen.
+        for i in pt::PAWN..pt::KING {
+            if !(self.pieces[color.index()][i] & bb).is_empty() {
+                return i;
+            }
+        }
+        // SAFETY: legal moves only capture an enemy piece, never the king.
+        unsafe { std::hint::unreachable_unchecked() }
+    }
+
+    /// Starts a move: the en-passant square is cleared and kept for unmake.
     fn begin_move(&mut self) -> Undo {
         let prev_ep = self.ep_square;
         self.ep_square = EpCaptureSquare::none();
@@ -233,8 +301,8 @@ impl Board {
 
     /// Debug FEN. `turn` and `castling` are passed in because they live in
     /// `Pos`'s type, not in `Board`. Clocks aren't tracked, so they print as `0 1`.
-    pub fn to_fen(&self, turn: RtTurn, castling: RtCastling) -> String {
-        FenExport(&BoardFen(self, turn, castling)).to_string()
+    pub fn to_fen(self, turn: RtTurn, castling: RtCastling) -> String {
+        FenExport(&BoardFen(self.to_piece_info(), self.ep_square, turn, castling)).to_string()
     }
 }
 
@@ -277,10 +345,10 @@ impl LegalBoard {
     /// Returns the side to move and the castling rights alongside, which
     /// `perft_fen` turns into `Pos`'s type parameters.
     pub fn parse(fen: &str) -> Result<(LegalBoard, RtSide, RtCastling), PositionError> {
-        let (board, side, castling) = parse_fen(fen)?;
+        let (pieces, ep_square, side, castling) = parse_fen(fen)?;
+        let pieces = &pieces;
         let us = side.color();
         let them = !us;
-        let pieces = &board.pieces;
         let occ = pieces.get_occupancy();
 
         for color in [us, them] {
@@ -294,7 +362,7 @@ impl LegalBoard {
         }
 
         if let Some(their_king) = pieces.get_bitboard(piece_type::KING, them).lsb()
-            && !attackers_to(their_king, occ, us, &piece_array(pieces, us)).is_empty()
+            && !attackers_to(their_king, occ, us, &PIECE_TYPES.map(|t| pieces.get_bitboard(t, us))).is_empty()
         {
             return Err(PositionError::OpponentInCheck);
         }
@@ -322,7 +390,7 @@ impl LegalBoard {
 
         // The capture square holds the pawn that just double-pushed: it must be
         // on that push's destination rank, with the two squares it passed empty.
-        if let Some(cap) = board.ep_square.v() {
+        if let Some(cap) = ep_square.v() {
             let cap_bb = Bitboard::from(cap);
             let push_rank = pawn_utils::forward(Bitboard::from(pawn_utils::start_rank(them)), pawn_utils::double_step(them));
             let passed = pawn_utils::backward(cap_bb, pawn_utils::single_step(them)) | pawn_utils::backward(cap_bb, pawn_utils::double_step(them));
@@ -332,35 +400,27 @@ impl LegalBoard {
             }
         }
 
-        Ok((LegalBoard(board), side, castling))
+        Ok((LegalBoard(Board::from_piece_info(pieces, ep_square)), side, castling))
     }
 }
 
-/// Adapter giving `Board` + the type-level turn the shape `FenExport` wants.
-struct BoardFen<'a>(&'a Board, RtTurn, RtCastling);
+/// Adapter giving the board (as nephrid's `PieceInfo`) plus the type-level
+/// turn and castling rights the shape `FenExport` wants.
+struct BoardFen(PieceInfo, EpCaptureSquare, RtTurn, RtCastling);
 
-impl FenSource for BoardFen<'_> {
+impl FenSource for BoardFen {
     fn pieces(&self) -> &PieceInfo {
-        &self.0.pieces
+        &self.0
     }
     fn turn(&self) -> RtTurn {
-        self.1
+        self.2
     }
     fn castling(&self) -> RtCastling {
-        self.2
+        self.3
     }
     // the stored color is that of the pawn being captured, i.e. the side not to move
     fn ep_target(&self) -> EpTargetSquare {
-        EpTargetSquare::from((self.0.ep_square, !self.1))
-    }
-}
-
-impl Default for Board {
-    fn default() -> Self {
-        Board {
-            pieces: PieceInfo::default(),
-            ep_square: EpCaptureSquare::none(),
-        }
+        EpTargetSquare::from((self.1, !self.2))
     }
 }
 
@@ -398,215 +458,185 @@ pub trait MoveFlag {
     fn unmake(board: &mut Board, from: Square, to: Square, us: Color, undo: Self::Undo);
 }
 
+/// A piece type at the type level, so a move's flag says which piece board it
+/// changes.
+pub trait PieceKind {
+    const PT: usize;
+}
+
 mod move_flags {
     use super::*;
 
-    pub struct Quiet;
+    macro_rules! piece_kinds {
+        ($($name:ident = $pt:expr),*) => {$(
+            pub struct $name;
+            impl PieceKind for $name {
+                const PT: usize = $pt;
+            }
+        )*};
+    }
+    piece_kinds!(
+        Pawn = pt::PAWN,
+        Knight = pt::KNIGHT,
+        Bishop = pt::BISHOP,
+        Rook = pt::ROOK,
+        Queen = pt::QUEEN,
+        King = pt::KING
+    );
+
+    /// A `P` moves to an empty square.
+    pub struct Quiet<P>(PhantomData<P>);
+    /// A `P` captures on `to`.
+    pub struct Capture<P>(PhantomData<P>);
+    /// A `P` captures the opponent's queenside rook on its home square.
+    pub struct CaptureRookQueenside<P>(PhantomData<P>);
+    /// A `P` captures the opponent's kingside rook on its home square.
+    pub struct CaptureRookKingside<P>(PhantomData<P>);
     pub struct DoublePawnPush;
-    pub struct PromotionKnight;
-    pub struct PromotionBishop;
-    pub struct PromotionRook;
-    pub struct PromotionQueen;
-    pub struct CapturePromotionKnight;
-    pub struct CapturePromotionBishop;
-    pub struct CapturePromotionRook;
-    pub struct CapturePromotionQueen;
+    pub struct EnPassant;
+    /// A pawn promotes to a `P` on an empty square.
+    pub struct Promotion<P>(PhantomData<P>);
+    /// A pawn captures and promotes to a `P`.
+    pub struct CapturePromotion<P>(PhantomData<P>);
     pub struct KingCastle;
     pub struct QueenCastle;
-    pub struct Capture;
-    pub struct CaptureRookQueenside;
-    pub struct CaptureRookKingside;
-    pub struct EnPassant;
 
-    impl MoveFlag for Quiet {
+    fn from_to(from: Square, to: Square) -> Bitboard {
+        Bitboard::from(from) | Bitboard::from(to)
+    }
+
+    /// Make and unmake of a capture of whatever stands on `$cap` (a square
+    /// expression over `to` and `us`), with `$our_move` as our side's part.
+    macro_rules! capture_ops {
+        ($cap:expr, |$b:ident, $from:ident, $to:ident, $us:ident| $our_move:block) => {
+            type Undo = CaptureUndo;
+            fn make($b: &mut Board, $from: Square, $to: Square, $us: Color) -> CaptureUndo {
+                let cap = $cap;
+                let captured = $b.piece_type_at(!$us, cap);
+                $b.toggle(!$us, captured, Bitboard::from(cap));
+                let base = $b.begin_move();
+                $our_move
+                CaptureUndo { base, captured }
+            }
+            fn unmake($b: &mut Board, $from: Square, $to: Square, $us: Color, undo: CaptureUndo) {
+                let cap = $cap;
+                $our_move
+                $b.toggle(!$us, undo.captured, Bitboard::from(cap));
+                $b.end_move(undo.base);
+            }
+        };
+    }
+
+    /// Make and unmake of a non-capture: `$our_move` flips the same squares
+    /// both ways.
+    macro_rules! quiet_ops {
+        (|$b:ident, $from:ident, $to:ident, $us:ident| $our_move:block) => {
+            type Undo = Undo;
+            fn make($b: &mut Board, $from: Square, $to: Square, $us: Color) -> Undo {
+                let undo = $b.begin_move();
+                $our_move
+                undo
+            }
+            fn unmake($b: &mut Board, $from: Square, $to: Square, $us: Color, undo: Undo) {
+                $our_move
+                $b.end_move(undo);
+            }
+        };
+    }
+
+    impl<P: PieceKind> MoveFlag for Quiet<P> {
         type ApplyCastling<C: Castling, T: Turn> = C;
         type ApplyEp = ep_squares::None;
-        type Undo = Undo;
-        fn make(board: &mut Board, from: Square, to: Square, _us: Color) -> Undo {
-            let undo = board.begin_move();
-            board.move_piece(from, to);
-            undo
-        }
-        fn unmake(board: &mut Board, from: Square, to: Square, _us: Color, undo: Undo) {
-            board.move_piece(to, from);
-            board.end_move(undo);
-        }
+        quiet_ops!(|b, from, to, us| {
+            b.toggle(us, P::PT, from_to(from, to));
+        });
+    }
+
+    impl<P: PieceKind> MoveFlag for Capture<P> {
+        type ApplyCastling<C: Castling, T: Turn> = C;
+        type ApplyEp = ep_squares::None;
+        capture_ops!(to, |b, from, to, us| {
+            b.toggle(us, P::PT, from_to(from, to));
+        });
+    }
+
+    impl<P: PieceKind> MoveFlag for CaptureRookQueenside<P> {
+        type ApplyCastling<C: Castling, T: Turn> = C::Take_Q<T::Next>;
+        type ApplyEp = ep_squares::None;
+        capture_ops!(to, |b, from, to, us| {
+            b.toggle(us, P::PT, from_to(from, to));
+        });
+    }
+
+    impl<P: PieceKind> MoveFlag for CaptureRookKingside<P> {
+        type ApplyCastling<C: Castling, T: Turn> = C::Take_K<T::Next>;
+        type ApplyEp = ep_squares::None;
+        capture_ops!(to, |b, from, to, us| {
+            b.toggle(us, P::PT, from_to(from, to));
+        });
     }
 
     impl MoveFlag for DoublePawnPush {
         type ApplyCastling<C: Castling, T: Turn> = C;
         type ApplyEp = ep_squares::Some;
         type Undo = Undo;
-        fn make(board: &mut Board, from: Square, to: Square, _us: Color) -> Undo {
+        fn make(board: &mut Board, from: Square, to: Square, us: Color) -> Undo {
             let undo = board.begin_move();
-            board.move_piece(from, to);
-            // SAFETY: if the input move is a double pawn push, this is correct. The
-            // capture square is the doubled pawn's destination square.
+            board.toggle(us, pt::PAWN, from_to(from, to));
+            // SAFETY: the capture square is the double-pushed pawn's square.
             board.ep_square = unsafe { EpCaptureSquare::some(to) };
             undo
         }
-        fn unmake(board: &mut Board, from: Square, to: Square, _us: Color, undo: Undo) {
-            board.move_piece(to, from);
+        fn unmake(board: &mut Board, from: Square, to: Square, us: Color, undo: Undo) {
+            board.toggle(us, pt::PAWN, from_to(from, to));
             board.end_move(undo);
-        }
-    }
-
-    impl MoveFlag for Capture {
-        type ApplyCastling<C: Castling, T: Turn> = C;
-        type ApplyEp = ep_squares::None;
-        type Undo = CaptureUndo;
-        fn make(board: &mut Board, from: Square, to: Square, _us: Color) -> CaptureUndo {
-            let captured = board.remove_piece(to);
-            let base = board.begin_move();
-            board.move_piece(from, to);
-            CaptureUndo { base, captured }
-        }
-        fn unmake(board: &mut Board, from: Square, to: Square, _us: Color, undo: CaptureUndo) {
-            board.move_piece(to, from);
-            board.put_piece(to, undo.captured);
-            board.end_move(undo.base);
-        }
-    }
-
-    impl MoveFlag for CaptureRookQueenside {
-        type ApplyCastling<C: Castling, T: Turn> = C::Take_Q<T::Next>;
-        type ApplyEp = ep_squares::None;
-        type Undo = CaptureUndo;
-        fn make(board: &mut Board, from: Square, to: Square, _us: Color) -> CaptureUndo {
-            let captured = board.remove_piece(to);
-            let base = board.begin_move();
-            board.move_piece(from, to);
-            CaptureUndo { base, captured }
-        }
-        fn unmake(board: &mut Board, from: Square, to: Square, _us: Color, undo: CaptureUndo) {
-            board.move_piece(to, from);
-            board.put_piece(to, undo.captured);
-            board.end_move(undo.base);
-        }
-    }
-
-    impl MoveFlag for CaptureRookKingside {
-        type ApplyCastling<C: Castling, T: Turn> = C::Take_K<T::Next>;
-        type ApplyEp = ep_squares::None;
-        type Undo = CaptureUndo;
-        fn make(board: &mut Board, from: Square, to: Square, _us: Color) -> CaptureUndo {
-            let captured = board.remove_piece(to);
-            let base = board.begin_move();
-            board.move_piece(from, to);
-            CaptureUndo { base, captured }
-        }
-        fn unmake(board: &mut Board, from: Square, to: Square, _us: Color, undo: CaptureUndo) {
-            board.move_piece(to, from);
-            board.put_piece(to, undo.captured);
-            board.end_move(undo.base);
         }
     }
 
     impl MoveFlag for EnPassant {
         type ApplyCastling<C: Castling, T: Turn> = C;
         type ApplyEp = ep_squares::None;
-        type Undo = CaptureUndo;
-        fn make(board: &mut Board, from: Square, to: Square, us: Color) -> CaptureUndo {
-            let captured = board.remove_piece(ep_capture_square(to, us));
-            let base = board.begin_move();
-            board.move_piece(from, to);
-            CaptureUndo { base, captured }
-        }
-        fn unmake(board: &mut Board, from: Square, to: Square, us: Color, undo: CaptureUndo) {
-            board.move_piece(to, from);
-            board.put_piece(ep_capture_square(to, us), undo.captured);
-            board.end_move(undo.base);
-        }
+        capture_ops!(ep_capture_square(to, us), |b, from, to, us| {
+            b.toggle(us, pt::PAWN, from_to(from, to));
+        });
     }
 
-    macro_rules! impl_promo {
-        ($flag:ident, $pt:path) => {
-            impl MoveFlag for $flag {
-                type ApplyCastling<C: Castling, T: Turn> = C;
-                type ApplyEp = ep_squares::None;
-                type Undo = Undo;
-                fn make(board: &mut Board, from: Square, to: Square, us: Color) -> Undo {
-                    let undo = board.begin_move();
-                    board.remove_piece(from);
-                    board.put_piece(to, Piece::from((us, $pt)));
-                    undo
-                }
-                fn unmake(board: &mut Board, from: Square, to: Square, us: Color, undo: Undo) {
-                    board.remove_piece(to);
-                    board.put_piece(from, Piece::from((us, piece_type::PAWN)));
-                    board.end_move(undo);
-                }
-            }
-        };
+    impl<P: PieceKind> MoveFlag for Promotion<P> {
+        type ApplyCastling<C: Castling, T: Turn> = C;
+        type ApplyEp = ep_squares::None;
+        quiet_ops!(|b, from, to, us| {
+            b.toggle(us, pt::PAWN, Bitboard::from(from));
+            b.toggle(us, P::PT, Bitboard::from(to));
+        });
     }
-    impl_promo!(PromotionKnight, piece_type::KNIGHT);
-    impl_promo!(PromotionBishop, piece_type::BISHOP);
-    impl_promo!(PromotionRook, piece_type::ROOK);
-    impl_promo!(PromotionQueen, piece_type::QUEEN);
 
-    macro_rules! impl_capture_promo {
-        ($flag:ident, $pt:path) => {
-            impl MoveFlag for $flag {
-                type ApplyCastling<C: Castling, T: Turn> = C;
-                type ApplyEp = ep_squares::None;
-                type Undo = CaptureUndo;
-                fn make(board: &mut Board, from: Square, to: Square, us: Color) -> CaptureUndo {
-                    let captured = board.remove_piece(to);
-                    let base = board.begin_move();
-                    board.remove_piece(from);
-                    board.put_piece(to, Piece::from((us, $pt)));
-                    CaptureUndo { base, captured }
-                }
-                fn unmake(board: &mut Board, from: Square, to: Square, us: Color, undo: CaptureUndo) {
-                    board.remove_piece(to);
-                    board.put_piece(from, Piece::from((us, piece_type::PAWN)));
-                    board.put_piece(to, undo.captured);
-                    board.end_move(undo.base);
-                }
-            }
-        };
+    impl<P: PieceKind> MoveFlag for CapturePromotion<P> {
+        type ApplyCastling<C: Castling, T: Turn> = C;
+        type ApplyEp = ep_squares::None;
+        capture_ops!(to, |b, from, to, us| {
+            b.toggle(us, pt::PAWN, Bitboard::from(from));
+            b.toggle(us, P::PT, Bitboard::from(to));
+        });
     }
-    impl_capture_promo!(CapturePromotionKnight, piece_type::KNIGHT);
-    impl_capture_promo!(CapturePromotionBishop, piece_type::BISHOP);
-    impl_capture_promo!(CapturePromotionRook, piece_type::ROOK);
-    impl_capture_promo!(CapturePromotionQueen, piece_type::QUEEN);
 
     impl MoveFlag for KingCastle {
         type ApplyCastling<C: Castling, T: Turn> = <<C as Castling>::Take_K<T> as Castling>::Take_Q<T>;
         type ApplyEp = ep_squares::None;
-        type Undo = Undo;
-        fn make(board: &mut Board, from: Square, to: Square, us: Color) -> Undo {
+        quiet_ops!(|b, from, to, us| {
             let rank = castling_utils::castling_rank(us);
-            let undo = board.begin_move();
-            board.move_piece(from, to);
-            board.move_piece(Square::from((files::H, rank)), Square::from((files::F, rank)));
-            undo
-        }
-        fn unmake(board: &mut Board, from: Square, to: Square, us: Color, undo: Undo) {
-            let rank = castling_utils::castling_rank(us);
-            board.move_piece(to, from);
-            board.move_piece(Square::from((files::F, rank)), Square::from((files::H, rank)));
-            board.end_move(undo);
-        }
+            b.toggle(us, pt::KING, from_to(from, to));
+            b.toggle(us, pt::ROOK, from_to(Square::from((files::H, rank)), Square::from((files::F, rank))));
+        });
     }
 
     impl MoveFlag for QueenCastle {
         type ApplyCastling<C: Castling, T: Turn> = <<C as Castling>::Take_K<T> as Castling>::Take_Q<T>;
         type ApplyEp = ep_squares::None;
-        type Undo = Undo;
-        fn make(board: &mut Board, from: Square, to: Square, us: Color) -> Undo {
+        quiet_ops!(|b, from, to, us| {
             let rank = castling_utils::castling_rank(us);
-            let undo = board.begin_move();
-            board.move_piece(from, to);
-            board.move_piece(Square::from((files::A, rank)), Square::from((files::D, rank)));
-            undo
-        }
-        fn unmake(board: &mut Board, from: Square, to: Square, us: Color, undo: Undo) {
-            let rank = castling_utils::castling_rank(us);
-            board.move_piece(to, from);
-            board.move_piece(Square::from((files::D, rank)), Square::from((files::A, rank)));
-            board.end_move(undo);
-        }
+            b.toggle(us, pt::KING, from_to(from, to));
+            b.toggle(us, pt::ROOK, from_to(Square::from((files::A, rank)), Square::from((files::D, rank))));
+        });
     }
 
     // Wrappers that drop castling rights from the type-level `C` on top of
@@ -794,18 +824,6 @@ pub fn perft<'a, 'id, T: Turn, C: Castling, Ep: EpSquare>(pos: Pos<'a, 'id, T, C
     fold_moves(pos, 0, Counter { pos, depth }, token)
 }
 
-/// Piece bitboards for `color`, in order PAWN, KNIGHT, BISHOP, ROOK, QUEEN, KING.
-fn piece_array(pieces: &PieceInfo, color: Color) -> [Bitboard; 6] {
-    [
-        pieces.get_bitboard(piece_type::PAWN, color),
-        pieces.get_bitboard(piece_type::KNIGHT, color),
-        pieces.get_bitboard(piece_type::BISHOP, color),
-        pieces.get_bitboard(piece_type::ROOK, color),
-        pieces.get_bitboard(piece_type::QUEEN, color),
-        pieces.get_bitboard(piece_type::KING, color),
-    ]
-}
-
 /// Pieces of `by` that attack `to`, given the occupancy `occ`.
 fn attackers_to(to: Square, occ: Bitboard, by: Color, p: &[Bitboard; 6]) -> Bitboard {
     (rook::Rook::lookup_attacks(to, occ) & (p[3] | p[4]))
@@ -865,9 +883,9 @@ where
     // this copies ~a dozen `u64` bitboards, not the board itself.
     let s = {
         let board = &pos.board.borrow(token).0;
-        let occ = board.pieces.get_occupancy();
-        let us_pieces = piece_array(&board.pieces, us);
-        let enemy = piece_array(&board.pieces, !us);
+        let occ = board.occupancy();
+        let us_pieces = board.pieces[us.index()];
+        let enemy = board.pieces[(!us).index()];
 
         // SAFETY: a `Pos` only exists for a `LegalBoard`, which has exactly one
         // king per side, and legal moves never capture a king.
@@ -900,8 +918,8 @@ where
         Snapshot {
             occ,
             empty: !occ,
-            us_bb: board.pieces.get_color_bb(us),
-            them_bb: board.pieces.get_color_bb(!us),
+            us_bb: board.colors[us.index()],
+            them_bb: board.colors[(!us).index()],
             us: us_pieces,
             enemy,
             king_sq,
@@ -962,17 +980,21 @@ where
         }};
     }
 
-    // Emit captures, routing home-rook captures to their dedicated flags.
-    // `$wrap` wraps every flag, for the moves of a king or home rook.
+    // Emit captures by a `$piece`, routing home-rook captures to their
+    // dedicated flags. `$wrap` wraps every flag, for the moves of a king or
+    // home rook.
     macro_rules! emit_captures {
-        ($from:expr, $captures:expr) => {
-            emit_captures!(@flags $from, $captures, move_flags::Capture, move_flags::CaptureRookQueenside, move_flags::CaptureRookKingside)
-        };
-        ($from:expr, $captures:expr, $wrap:ident) => {
+        ($piece:ident, $from:expr, $captures:expr) => {
             emit_captures!(@flags $from, $captures,
-                move_flags::$wrap<move_flags::Capture>,
-                move_flags::$wrap<move_flags::CaptureRookQueenside>,
-                move_flags::$wrap<move_flags::CaptureRookKingside>)
+                move_flags::Capture<move_flags::$piece>,
+                move_flags::CaptureRookQueenside<move_flags::$piece>,
+                move_flags::CaptureRookKingside<move_flags::$piece>)
+        };
+        ($piece:ident, $from:expr, $captures:expr, $wrap:ident) => {
+            emit_captures!(@flags $from, $captures,
+                move_flags::$wrap<move_flags::Capture<move_flags::$piece>>,
+                move_flags::$wrap<move_flags::CaptureRookQueenside<move_flags::$piece>>,
+                move_flags::$wrap<move_flags::CaptureRookKingside<move_flags::$piece>>)
         };
         (@flags $from:expr, $captures:expr, $cap:ty, $cap_q:ty, $cap_k:ty) => {{
             let caps = $captures;
@@ -1005,17 +1027,17 @@ where
             } else if !(Bitboard::from(to) & rook_k_bb).is_empty() {
                 emit_capture_promos!(@four from, to, TakesRookK);
             } else {
-                emit!(move_flags::CapturePromotionKnight, from, to);
-                emit!(move_flags::CapturePromotionBishop, from, to);
-                emit!(move_flags::CapturePromotionRook, from, to);
-                emit!(move_flags::CapturePromotionQueen, from, to);
+                emit!(move_flags::CapturePromotion<move_flags::Knight>, from, to);
+                emit!(move_flags::CapturePromotion<move_flags::Bishop>, from, to);
+                emit!(move_flags::CapturePromotion<move_flags::Rook>, from, to);
+                emit!(move_flags::CapturePromotion<move_flags::Queen>, from, to);
             }
         }};
         (@four $from:expr, $to:expr, $wrap:ident) => {
-            emit!(move_flags::$wrap<move_flags::CapturePromotionKnight>, $from, $to);
-            emit!(move_flags::$wrap<move_flags::CapturePromotionBishop>, $from, $to);
-            emit!(move_flags::$wrap<move_flags::CapturePromotionRook>, $from, $to);
-            emit!(move_flags::$wrap<move_flags::CapturePromotionQueen>, $from, $to);
+            emit!(move_flags::$wrap<move_flags::CapturePromotion<move_flags::Knight>>, $from, $to);
+            emit!(move_flags::$wrap<move_flags::CapturePromotion<move_flags::Bishop>>, $from, $to);
+            emit!(move_flags::$wrap<move_flags::CapturePromotion<move_flags::Rook>>, $from, $to);
+            emit!(move_flags::$wrap<move_flags::CapturePromotion<move_flags::Queen>>, $from, $to);
         };
     }
 
@@ -1029,31 +1051,36 @@ where
 
             let quiets = targets & quiet_mask;
             for_each_or_count!(quiets, 1, to => {
-                emit!(move_flags::Quiet, from, to);
+                emit!(move_flags::Quiet<move_flags::Knight>, from, to);
             });
 
-            emit_captures!(from, targets & capture_mask);
+            emit_captures!(Knight, from, targets & capture_mask);
         }
 
-        // Rook-like sliders (rooks + queens).
-        // TODO: deduplicate the pin_mask computation for the queens
-        // Sliders are looped over in two sets, unpinned and pinned, so only the
-        // (rare) pinned ones pay for the pin ray. `$mask` gives a piece's
-        // allowed squares.
-        macro_rules! rook_like_moves {
-            ($from_set:expr, $mask:expr, $quiet:ty $(, $wrap:ident)?) => {
+        // Sliders. Rooks, bishops and queens get their own loops, so every
+        // move's flag names its piece. Each runs in two sets, unpinned and
+        // pinned, so only the (rare) pinned ones pay for the pin ray.
+        // `$attacks` and `$mask` give a piece's attacked and allowed squares.
+        macro_rules! slider_moves {
+            ($from_set:expr, $attacks:expr, $mask:expr, $piece:ident, $quiet:ty $(, $wrap:ident)?) => {
                 for from in $from_set {
-                    let targets = rook::Rook::lookup_attacks(from, s.occ) & $mask(from);
+                    let targets = $attacks(from) & $mask(from);
 
                     let quiets = targets & quiet_mask;
                     for_each_or_count!(quiets, 1, to => {
                         emit!($quiet, from, to);
                     });
 
-                    emit_captures!(from, targets & capture_mask $(, $wrap)?);
+                    emit_captures!($piece, from, targets & capture_mask $(, $wrap)?);
                 }
             };
         }
+        let rook_attacks = |from| rook::Rook::lookup_attacks(from, s.occ);
+        let bishop_attacks = |from| bishop::Bishop::lookup_attacks(from, s.occ);
+        let queen_attacks = |from| rook_attacks(from) | bishop_attacks(from);
+        let unpinned = |_| Bitboard::full();
+        let pinned = |from| Bitboard::ray(from, s.king_sq);
+
         // With `C` exact, a right in `C` means its rook still stands on its home
         // square, and that rook's moves drop the right. Both sets are compile-time
         // empty when `C` has no right for us, and for a BULK visitor, which only
@@ -1069,36 +1096,49 @@ where
         } else {
             Bitboard::empty()
         };
-        debug_assert!((s.us[3] & (home_rook_k | home_rook_q)) == (home_rook_k | home_rook_q));
+        debug_assert!((s.us[pt::ROOK] & (home_rook_k | home_rook_q)) == (home_rook_k | home_rook_q));
         // A home rook is never pinned: with the right, the king stands on e1/e8,
         // and a pinner would have to stand beyond the corner.
         debug_assert!(((home_rook_k | home_rook_q) & s.blockers).is_empty());
-        let unpinned = |_| Bitboard::full();
-        let pinned = |from| Bitboard::ray(from, s.king_sq);
-        let rook_like = (s.us[3] | s.us[4]) & !(home_rook_k | home_rook_q);
-        rook_like_moves!(rook_like & !s.blockers, unpinned, move_flags::Quiet);
-        rook_like_moves!(rook_like & s.blockers, pinned, move_flags::Quiet);
-        rook_like_moves!(home_rook_k, unpinned, move_flags::RookLeavesK<move_flags::Quiet>, RookLeavesK);
-        rook_like_moves!(home_rook_q, unpinned, move_flags::RookLeavesQ<move_flags::Quiet>, RookLeavesQ);
+        let rooks = s.us[pt::ROOK] & !(home_rook_k | home_rook_q);
+        slider_moves!(rooks & !s.blockers, rook_attacks, unpinned, Rook, move_flags::Quiet<move_flags::Rook>);
+        slider_moves!(rooks & s.blockers, rook_attacks, pinned, Rook, move_flags::Quiet<move_flags::Rook>);
+        slider_moves!(
+            home_rook_k,
+            rook_attacks,
+            unpinned,
+            Rook,
+            move_flags::RookLeavesK<move_flags::Quiet<move_flags::Rook>>,
+            RookLeavesK
+        );
+        slider_moves!(
+            home_rook_q,
+            rook_attacks,
+            unpinned,
+            Rook,
+            move_flags::RookLeavesQ<move_flags::Quiet<move_flags::Rook>>,
+            RookLeavesQ
+        );
 
-        // Bishop-like sliders (bishops + queens), split the same way.
-        macro_rules! bishop_like_moves {
-            ($from_set:expr, $mask:expr) => {
-                for from in $from_set {
-                    let targets = bishop::Bishop::lookup_attacks(from, s.occ) & $mask(from);
+        let bishops = s.us[pt::BISHOP];
+        slider_moves!(
+            bishops & !s.blockers,
+            bishop_attacks,
+            unpinned,
+            Bishop,
+            move_flags::Quiet<move_flags::Bishop>
+        );
+        slider_moves!(
+            bishops & s.blockers,
+            bishop_attacks,
+            pinned,
+            Bishop,
+            move_flags::Quiet<move_flags::Bishop>
+        );
 
-                    let quiets = targets & quiet_mask;
-                    for_each_or_count!(quiets, 1, to => {
-                        emit!(move_flags::Quiet, from, to);
-                    });
-
-                    emit_captures!(from, targets & capture_mask);
-                }
-            };
-        }
-        let bishop_like = s.us[2] | s.us[4];
-        bishop_like_moves!(bishop_like & !s.blockers, unpinned);
-        bishop_like_moves!(bishop_like & s.blockers, pinned);
+        let queens = s.us[pt::QUEEN];
+        slider_moves!(queens & !s.blockers, queen_attacks, unpinned, Queen, move_flags::Quiet<move_flags::Queen>);
+        slider_moves!(queens & s.blockers, queen_attacks, pinned, Queen, move_flags::Quiet<move_flags::Queen>);
 
         // Pawns. With enough pawns, bulk-generate the unpinned ones with
         // bitboard shifts; below that the fixed shift overhead isn't worth it
@@ -1130,16 +1170,20 @@ where
             }
 
             // Single pushes (non-promoting).
-            emit_shift!(move_flags::Quiet, pawn_utils::forward(unpinned & non_promo, step) & quiet_mask, step);
+            emit_shift!(
+                move_flags::Quiet<move_flags::Pawn>,
+                pawn_utils::forward(unpinned & non_promo, step) & quiet_mask,
+                step
+            );
 
             // Single pushes (promoting).
             for_each_or_count!(pawn_utils::forward(unpinned & promo_pawns, step) & quiet_mask, 4, to => {
                 // SAFETY: `to` is a shift of an on-board pawn by `step`.
                 let from = unsafe { offset(to, step.neg()) };
-                emit!(move_flags::PromotionKnight, from, to);
-                emit!(move_flags::PromotionBishop, from, to);
-                emit!(move_flags::PromotionRook, from, to);
-                emit!(move_flags::PromotionQueen, from, to);
+                emit!(move_flags::Promotion<move_flags::Knight>, from, to);
+                emit!(move_flags::Promotion<move_flags::Bishop>, from, to);
+                emit!(move_flags::Promotion<move_flags::Rook>, from, to);
+                emit!(move_flags::Promotion<move_flags::Queen>, from, to);
             });
 
             // Double pushes: the middle square just needs to be empty; the
@@ -1149,12 +1193,12 @@ where
 
             // Captures (non-promoting): west and east, guarding against file wrap.
             emit_shift!(
-                move_flags::Capture,
+                move_flags::Capture<move_flags::Pawn>,
                 pawn_utils::forward((unpinned & non_promo) & !a_file, west) & capture_mask,
                 west
             );
             emit_shift!(
-                move_flags::Capture,
+                move_flags::Capture<move_flags::Pawn>,
                 pawn_utils::forward((unpinned & non_promo) & !h_file, east) & capture_mask,
                 east
             );
@@ -1180,12 +1224,12 @@ where
                 let push = pawn_utils::forward(from_bb, step) & quiet_mask & mask;
                 if let Some(to) = push.lsb() {
                     if promo {
-                        emit!(move_flags::PromotionKnight, from, to);
-                        emit!(move_flags::PromotionBishop, from, to);
-                        emit!(move_flags::PromotionRook, from, to);
-                        emit!(move_flags::PromotionQueen, from, to);
+                        emit!(move_flags::Promotion<move_flags::Knight>, from, to);
+                        emit!(move_flags::Promotion<move_flags::Bishop>, from, to);
+                        emit!(move_flags::Promotion<move_flags::Rook>, from, to);
+                        emit!(move_flags::Promotion<move_flags::Queen>, from, to);
                     } else {
-                        emit!(move_flags::Quiet, from, to);
+                        emit!(move_flags::Quiet<move_flags::Pawn>, from, to);
                     }
                 }
 
@@ -1204,7 +1248,7 @@ where
                     if promo {
                         emit_capture_promos!(from, to);
                     } else {
-                        emit!(move_flags::Capture, from, to);
+                        emit!(move_flags::Capture<move_flags::Pawn>, from, to);
                     }
                 });
             }
@@ -1218,12 +1262,12 @@ where
                 let push = pawn_utils::forward(from_bb, step) & quiet_mask & mask;
                 if let Some(to) = push.lsb() {
                     if promo {
-                        emit!(move_flags::PromotionKnight, from, to);
-                        emit!(move_flags::PromotionBishop, from, to);
-                        emit!(move_flags::PromotionRook, from, to);
-                        emit!(move_flags::PromotionQueen, from, to);
+                        emit!(move_flags::Promotion<move_flags::Knight>, from, to);
+                        emit!(move_flags::Promotion<move_flags::Bishop>, from, to);
+                        emit!(move_flags::Promotion<move_flags::Rook>, from, to);
+                        emit!(move_flags::Promotion<move_flags::Queen>, from, to);
                     } else {
-                        emit!(move_flags::Quiet, from, to);
+                        emit!(move_flags::Quiet<move_flags::Pawn>, from, to);
                     }
                 }
 
@@ -1242,7 +1286,7 @@ where
                     if promo {
                         emit_capture_promos!(from, to);
                     } else {
-                        emit!(move_flags::Capture, from, to);
+                        emit!(move_flags::Capture<move_flags::Pawn>, from, to);
                     }
                 });
             }
@@ -1263,16 +1307,13 @@ where
             let ep_from = pawn_utils::backward(pawn_utils::forward(pawns & !a_file, west) & tgt_bb, west)
                 | pawn_utils::backward(pawn_utils::forward(pawns & !h_file, east) & tgt_bb, east);
             for from in ep_from {
+                // The king must not be exposed once both pawns have moved off
+                // their squares (a pin along the rank, through both of them).
                 let legal = {
-                    let board = &mut pos.board.borrow_mut(token).0;
-                    let captured = board.remove_piece(cap);
-                    board.move_piece(from, tgt);
-                    let occ_after = board.pieces.get_occupancy();
-                    let enemy_after = piece_array(&board.pieces, !us);
-                    let legal = attackers_to(s.king_sq, occ_after, !us, &enemy_after).is_empty();
-                    board.move_piece(tgt, from);
-                    board.put_piece(cap, captured);
-                    legal
+                    let occ_after = (s.occ & !(Bitboard::from(from) | Bitboard::from(cap))) | tgt_bb;
+                    let mut enemy_after = s.enemy;
+                    enemy_after[pt::PAWN] &= !Bitboard::from(cap);
+                    attackers_to(s.king_sq, occ_after, !us, &enemy_after).is_empty()
                 };
                 if legal {
                     emit!(move_flags::EnPassant, from, tgt);
@@ -1350,9 +1391,9 @@ where
             safe
         };
         for_each_or_count!(safe & s.empty, 1, to => {
-            emit!(move_flags::KingMove<move_flags::Quiet>, s.king_sq, to);
+            emit!(move_flags::KingMove<move_flags::Quiet<move_flags::King>>, s.king_sq, to);
         });
-        emit_captures!(s.king_sq, safe & s.them_bb, KingMove);
+        emit_captures!(King, s.king_sq, safe & s.them_bb, KingMove);
 
         if C::has_k::<T>() && n_checkers == 0 {
             // f is a king target whenever the path is empty, so `safe` has it.
@@ -1396,9 +1437,10 @@ const impl From<RtTurn> for RtSide {
     }
 }
 
-/// Parse a FEN into a board, the side to move, and the castling-rights bitmask.
-/// Syntax only; `LegalBoard::parse` adds the checks move generation relies on.
-fn parse_fen(fen: &str) -> Result<(Board, RtSide, RtCastling), FenParseError> {
+/// Parse a FEN into nephrid's piece placement, the en-passant capture square,
+/// the side to move and the castling rights. Syntax only; `LegalBoard::parse`
+/// adds the checks move generation relies on.
+fn parse_fen(fen: &str) -> Result<(PieceInfo, EpCaptureSquare, RtSide, RtCastling), FenParseError> {
     let FenParts {
         pieces,
         turn,
@@ -1406,15 +1448,7 @@ fn parse_fen(fen: &str) -> Result<(Board, RtSide, RtCastling), FenParseError> {
         ep_target,
         ..
     } = FenImport(&mut Tokenizer::new(fen)).parts()?;
-
-    let board = Board {
-        pieces,
-        ep_square: EpCaptureSquare::from((ep_target, !turn)),
-    };
-
-    let side = RtSide::from(turn);
-
-    Ok((board, side, castling))
+    Ok((pieces, EpCaptureSquare::from((ep_target, !turn)), RtSide::from(turn), castling))
 }
 
 macro_rules! perft_fen_dispatch {
@@ -1462,7 +1496,8 @@ mod tests {
             "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R b KQkq - 0 1",
             "rnbqkbnr/pppp1ppp/8/8/4Pp2/8/PPPP2PP/RNBQKBNR b KQkq e3 0 1",
         ] {
-            let (board, side, castling) = parse_fen(fen).unwrap();
+            let (pieces, ep_square, side, castling) = parse_fen(fen).unwrap();
+            let board = Board::from_piece_info(&pieces, ep_square);
             let turn = if side == RtSide::White { colors::WHITE } else { colors::BLACK };
             assert_eq!(board.to_fen(turn, castling), fen);
         }
