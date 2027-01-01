@@ -279,13 +279,10 @@ impl Board {
     fn piece_type_at(&self, color: Color, sq: Square) -> usize {
         let bb = Bitboard::from(sq);
         // A king is never captured, so the search stops at the queen.
-        for i in pt::PAWN..pt::KING {
-            if !(self.pieces[color.index()][i] & bb).is_empty() {
-                return i;
-            }
-        }
+        let pieces = &self.pieces[color.index()][pt::PAWN..pt::KING];
+        let i = pieces.iter().position(|&p| !(p & bb).is_empty());
         // SAFETY: legal moves only capture an enemy piece, never the king.
-        unsafe { std::hint::unreachable_unchecked() }
+        pt::PAWN + unsafe { i.unwrap_unchecked() }
     }
 
     /// Starts a move: the en-passant square is cleared and kept for unmake.
