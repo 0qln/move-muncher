@@ -5,13 +5,14 @@
 #![feature(const_cmp)]
 #![feature(const_convert)]
 
+pub use engine::core::r#move::UciMove;
 use engine::core::{
     bitboard::Bitboard,
     castling::CastlingSide,
     color::{Color, colors},
     coordinates::{CompassRose, EpCaptureSquare, EpTargetSquare, Square, castling as castling_utils, compass_rose, files, pawn_utils},
     move_iter::{bishop, king, knight, pawn, rook, sliding_piece::SlidingAttacks},
-    piece::{Piece, PieceType, piece_type},
+    piece::{Piece, PieceType, PromoPieceType, piece_type, promo_piece_type},
     position::{FenExport, FenImport, FenParseError, FenParts, FenSource, PieceInfo},
 };
 use engine::core::{castling::castling_sides::*, color::colors::*};
@@ -158,7 +159,7 @@ impl EpSquare for ep_squares::Some {
     const AVAILABLE: bool = true;
 }
 
-pub trait Move: Copy {
+pub trait Move: Copy + UciMove {
     type Flag: MoveFlag;
 
     fn from(&self) -> Square;
@@ -451,6 +452,10 @@ pub trait MoveFlag {
     /// otherwise.
     type Undo: Copy;
 
+    /// The `pt` index of the piece a promotion turns the pawn into, for
+    /// printing the move.
+    const PROMOTES_TO: Option<usize> = None;
+
     fn make(board: &mut Board, from: Square, to: Square, us: Color) -> Self::Undo;
     fn unmake(board: &mut Board, from: Square, to: Square, us: Color, undo: Self::Undo);
 }
@@ -601,6 +606,7 @@ mod move_flags {
     impl<P: PieceKind> MoveFlag for Promotion<P> {
         type ApplyCastling<C: Castling, T: Turn> = C;
         type ApplyEp = ep_squares::None;
+        const PROMOTES_TO: Option<usize> = Some(P::PT);
         quiet_ops!(|b, from, to, us| {
             b.toggle(us, pt::PAWN, Bitboard::from(from));
             b.toggle(us, P::PT, Bitboard::from(to));
@@ -610,6 +616,7 @@ mod move_flags {
     impl<P: PieceKind> MoveFlag for CapturePromotion<P> {
         type ApplyCastling<C: Castling, T: Turn> = C;
         type ApplyEp = ep_squares::None;
+        const PROMOTES_TO: Option<usize> = Some(P::PT);
         capture_ops!(to, |b, from, to, us| {
             b.toggle(us, pt::PAWN, Bitboard::from(from));
             b.toggle(us, P::PT, Bitboard::from(to));
@@ -644,6 +651,7 @@ mod move_flags {
         () => {
             type ApplyEp = F::ApplyEp;
             type Undo = F::Undo;
+            const PROMOTES_TO: Option<usize> = F::PROMOTES_TO;
             fn make(board: &mut Board, from: Square, to: Square, us: Color) -> Self::Undo {
                 F::make(board, from, to, us)
             }
@@ -819,6 +827,66 @@ pub fn perft<'a, 'id, T: Turn, C: Castling, Ep: EpSquare>(pos: Pos<'a, 'id, T, C
     }
 
     fold_moves(pos, 0, Counter { pos, depth }, token)
+}
+
+/// Prints moves with nephrid's UCI notation.
+impl<F: MoveFlag> UciMove for MoveValue<F> {
+    fn uci_from(&self) -> Square {
+        self.from
+    }
+    fn uci_to(&self) -> Square {
+        self.to
+    }
+    fn uci_promotion(&self) -> Option<PromoPieceType> {
+        F::PROMOTES_TO.map(|p| match p {
+            pt::KNIGHT => promo_piece_type::KNIGHT,
+            pt::BISHOP => promo_piece_type::BISHOP,
+            pt::ROOK => promo_piece_type::ROOK,
+            pt::QUEEN => promo_piece_type::QUEEN,
+            _ => unreachable!("promotions are to N, B, R or Q"),
+        })
+    }
+}
+
+/// Receives the root moves of a split perft (`perft_divide_fen`). A trait with
+/// a generic method rather than a closure, because every move flag is its own
+/// type.
+pub trait DivideVisitor {
+    /// `m` is a legal root move and `nodes` the perft count below it. Print
+    /// the move with `m.uci()`.
+    fn visit<M: UciMove>(&mut self, m: &M, nodes: u64);
+}
+
+/// Perft split by root move: hands each legal move and the node count below it
+/// to `visitor`, in generation order, and returns the total. At depth 0 there
+/// are no moves to split by and the total is 1.
+fn divide<'a, 'id, T: Turn, C: Castling, Ep: EpSquare, V: DivideVisitor>(
+    pos: Pos<'a, 'id, T, C, Ep>,
+    token: &mut GhostToken<'id>,
+    depth: u8,
+    visitor: &mut V,
+) -> u64 {
+    if depth == 0 {
+        return 1;
+    }
+
+    struct Divider<'a, 'id, 'v, T, C, Ep, V> {
+        pos: Pos<'a, 'id, T, C, Ep>,
+        depth: u8,
+        visitor: &'v mut V,
+    }
+
+    impl<'a, 'id, T: Turn, C: Castling, Ep: EpSquare, V: DivideVisitor> MoveVisitor<'id, u64> for Divider<'a, 'id, '_, T, C, Ep, V> {
+        fn invoke<M: Move>(&mut self, total: u64, m: M, token: &mut GhostToken<'id>) -> u64 {
+            let (next, undo) = self.pos.make_move(m, token);
+            let nodes = perft(next, token, self.depth - 1);
+            next.unmake_move(m, undo, token);
+            self.visitor.visit(&m, nodes);
+            total + nodes
+        }
+    }
+
+    fold_moves(pos, 0, Divider { pos, depth, visitor }, token)
 }
 
 /// Pieces of `by` that attack `to`, given the occupancy `occ`.
@@ -1381,37 +1449,54 @@ fn parse_fen(fen: &str) -> Result<(PieceInfo, EpCaptureSquare, RtSide, RtCastlin
 }
 
 macro_rules! perft_fen_dispatch {
-    ($cell:expr, $token:expr, $depth:expr, $side:expr, $castling:expr, $ep:ty) => {
-        perft_fen_dispatch!(@arm $cell, $token, $depth, $side, $castling, $ep;
+    ($f:ident, $cell:expr, $token:expr, $depth:expr, $side:expr, $castling:expr, $ep:ty $(, $arg:expr)?) => {
+        perft_fen_dispatch!(@arm $f, $cell, $token, $depth, $side, $castling, $ep, [$($arg)?];
             (_0000, 0b0000), (_0001, 0b0001), (_0010, 0b0010), (_0011, 0b0011),
             (_0100, 0b0100), (_0101, 0b0101), (_0110, 0b0110), (_0111, 0b0111),
             (_1000, 0b1000), (_1001, 0b1001), (_1010, 0b1010), (_1011, 0b1011),
             (_1100, 0b1100), (_1101, 0b1101), (_1110, 0b1110), (_1111, 0b1111))
     };
-    (@arm $cell:expr, $token:expr, $depth:expr, $side:expr, $castling:expr, $ep:ty; $(($st:ident, $mask:literal)),* $(,)?) => {{
+    (@arm $f:ident, $cell:expr, $token:expr, $depth:expr, $side:expr, $castling:expr, $ep:ty, $args:tt; $(($st:ident, $mask:literal)),* $(,)?) => {{
         match ($side, $castling) {
             $(
-                (RtSide::White, $mask) => perft(Pos::<turns::White, castling::$st, $ep>::new($cell), $token, $depth),
-                (RtSide::Black, $mask) => perft(Pos::<turns::Black, castling::$st, $ep>::new($cell), $token, $depth),
+                (RtSide::White, $mask) => perft_fen_dispatch!(@call $f, Pos::<turns::White, castling::$st, $ep>::new($cell), $token, $depth, $args),
+                (RtSide::Black, $mask) => perft_fen_dispatch!(@call $f, Pos::<turns::Black, castling::$st, $ep>::new($cell), $token, $depth, $args),
             )*
             _ => unreachable!("invalid castling mask"),
         }
+    }};
+    (@call $f:ident, $pos:expr, $token:expr, $depth:expr, [$($arg:expr)?]) => {
+        $f($pos, $token, $depth $(, $arg)?)
+    };
+}
+
+/// Runs `$f(pos, token, depth[, arg])` on the position `$fen` describes, with
+/// its type-level state picked from the FEN.
+macro_rules! run_on_fen {
+    ($f:ident, $fen:expr, $depth:expr $(, $arg:expr)?) => {{
+        let (board, side, castling) = LegalBoard::parse($fen).expect("Invalid FEN");
+        let castling = castling.v();
+        let has_ep = board.0.ep_square.is_some();
+        GhostToken::new(|mut token| {
+            let cell = GhostCell::new(board);
+            if has_ep {
+                perft_fen_dispatch!($f, &cell, &mut token, $depth, side, castling, ep_squares::Some $(, $arg)?)
+            } else {
+                perft_fen_dispatch!($f, &cell, &mut token, $depth, side, castling, ep_squares::None $(, $arg)?)
+            }
+        })
     }};
 }
 
 /// Run perft from an arbitrary FEN string.
 pub fn perft_fen(fen: &str, depth: u8) -> u64 {
-    let (board, side, castling) = LegalBoard::parse(fen).expect("Invalid FEN");
-    let castling = castling.v();
-    let has_ep = board.0.ep_square.is_some();
-    GhostToken::new(|mut token| {
-        let cell = GhostCell::new(board);
-        if has_ep {
-            perft_fen_dispatch!(&cell, &mut token, depth, side, castling, ep_squares::Some)
-        } else {
-            perft_fen_dispatch!(&cell, &mut token, depth, side, castling, ep_squares::None)
-        }
-    })
+    run_on_fen!(perft, fen, depth)
+}
+
+/// Perft from a FEN, split by root move: hands each legal move and its node
+/// count to `visitor`, in generation order, and returns the total.
+pub fn perft_divide_fen(fen: &str, depth: u8, visitor: &mut impl DivideVisitor) -> u64 {
+    run_on_fen!(divide, fen, depth, visitor)
 }
 
 #[cfg(test)]
@@ -1484,6 +1569,52 @@ mod tests {
 
     fn assert_perft(fen: &str, depth: u8, expected: u64) {
         assert_eq!(perft_fen(fen, depth), expected, "perft({depth}) mismatch for {fen}");
+    }
+
+    /// The root moves in UCI notation with their node counts, and the total.
+    fn divide_collect(fen: &str, depth: u8) -> (Vec<(String, u64)>, u64) {
+        struct Collect(Vec<(String, u64)>);
+        impl DivideVisitor for Collect {
+            fn visit<M: UciMove>(&mut self, m: &M, nodes: u64) {
+                self.0.push((m.uci().to_string(), nodes));
+            }
+        }
+        let mut splits = Collect(Vec::new());
+        let total = perft_divide_fen(fen, depth, &mut splits);
+        (splits.0, total)
+    }
+
+    #[test]
+    fn divide_sums_to_perft() {
+        for fen in [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+            "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+            "4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1",
+        ] {
+            let (splits, total) = divide_collect(fen, 3);
+            assert_eq!(total, perft_fen(fen, 3), "{fen}");
+            assert_eq!(splits.iter().map(|(_, n)| n).sum::<u64>(), total, "{fen}");
+            assert_eq!(splits.len() as u64, perft_fen(fen, 1), "{fen}");
+        }
+    }
+
+    #[test]
+    fn divide_prints_uci_moves() {
+        let (kiwipete, _) = divide_collect("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1", 1);
+        let (pos5, _) = divide_collect("rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8", 1);
+        let (ep, _) = divide_collect("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1", 1);
+        let has = |splits: &[(String, u64)], mv: &str| splits.iter().any(|(m, _)| m == mv);
+        // Castling as the king's move; promotions with the piece letter.
+        for mv in ["e1g1", "e1c1", "e2a6"] {
+            assert!(has(&kiwipete, mv), "{mv} missing");
+        }
+        for mv in ["d7c8q", "d7c8r", "d7c8b", "d7c8n"] {
+            assert!(has(&pos5, mv), "{mv} missing");
+        }
+        assert!(has(&ep, "e5d6"));
+        assert_eq!(divide_collect("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1", 0), (Vec::new(), 1));
     }
 
     // The six standard perft positions (same set nephrid uses in

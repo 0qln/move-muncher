@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use clap::{Parser, ValueEnum};
-use muncher_core::perft_fen;
+use muncher_core::{DivideVisitor, UciMove, perft_divide_fen, perft_fen};
 
 #[derive(Parser, Debug)]
 #[command(version, about, long_about = None)]
@@ -23,6 +23,18 @@ enum Mode {
     Count,
     /// Every depth up to `--depth`, each timed, like Gigantua.
     Gigantua,
+    /// Node count per root move, then the total, like `go perft` in
+    /// Stockfish and nephrid.
+    Uci,
+}
+
+/// Prints each root move with its node count, as `go perft` does.
+struct PrintRootMoves;
+
+impl DivideVisitor for PrintRootMoves {
+    fn visit<M: UciMove>(&mut self, m: &M, nodes: u64) {
+        println!("{}: {nodes}", m.uci());
+    }
 }
 
 fn main() {
@@ -40,6 +52,15 @@ fn main() {
                 let mnps = nodes as f64 / elapsed.as_secs_f64() / 1e6;
                 println!("Perft {depth}: {nodes} {}ms {mnps:.2} MNodes/s", elapsed.as_millis());
             }
+        }
+        Mode::Uci => {
+            let start = Instant::now();
+            let nodes = perft_divide_fen(fen, args.depth, &mut PrintRootMoves);
+            let elapsed = start.elapsed();
+            let nps = (nodes as f64 / elapsed.as_secs_f64()) as u64;
+            println!("\nNodes searched: {nodes}");
+            println!("Time: {:.2} ms", elapsed.as_secs_f64() * 1e3);
+            println!("Nodes per second: {nps}");
         }
     }
 }
