@@ -872,10 +872,22 @@ where
         // SAFETY: a `Pos` only exists for a `LegalBoard`, which has exactly one
         // king per side, and legal moves never capture a king.
         let king_sq = unsafe { us_pieces[5].lsb().unwrap_unchecked() };
-        let checkers = attackers_to(king_sq, occ, !us, &enemy);
+        // Enemy sliders on the king's lines of an empty board: the only ones that
+        // can check or pin. Usually there are none, and then the two slider
+        // lookups for checks are skipped. No king term: `LegalBoard` rules out
+        // adjacent kings, and legal moves never create them.
+        let rook_lines = rook::lookup_attacks_0_occ(king_sq) & (enemy[3] | enemy[4]);
+        let bishop_lines = bishop::lookup_attacks_0_occ(king_sq) & (enemy[2] | enemy[4]);
+        let mut checkers = (knight::lookup_attacks(king_sq) & enemy[1]) | (pawn::lookup_attacks(king_sq, us) & enemy[0]);
+        if !rook_lines.is_empty() {
+            checkers |= rook::Rook::lookup_attacks(king_sq, occ) & rook_lines;
+        }
+        if !bishop_lines.is_empty() {
+            checkers |= bishop::Bishop::lookup_attacks(king_sq, occ) & bishop_lines;
+        }
 
         // X-ray blockers (pinned pieces).
-        let x_ray = (rook::lookup_attacks_0_occ(king_sq) & (enemy[3] | enemy[4])) | (bishop::lookup_attacks_0_occ(king_sq) & (enemy[2] | enemy[4]));
+        let x_ray = rook_lines | bishop_lines;
         let mut blockers = Bitboard::empty();
         let mut xb = x_ray;
         while let Some(x) = xb.pop_lsb() {
