@@ -9,7 +9,7 @@ use engine::core::{
     bitboard::Bitboard,
     castling::CastlingSide,
     color::{Color, colors},
-    coordinates::{EpCaptureSquare, EpTargetSquare, Square, castling as castling_utils, compass_rose, files, pawn_utils},
+    coordinates::{CompassRose, EpCaptureSquare, EpTargetSquare, Square, castling as castling_utils, compass_rose, files, pawn_utils},
     move_iter::{bishop, king, knight, pawn, rook, sliding_piece::SlidingAttacks},
     piece::{Piece, piece_type},
     position::{FenExport, FenImport, FenParseError, FenParts, FenSource, PieceInfo},
@@ -191,11 +191,21 @@ pub struct Board {
     castling: RtCastling,
 }
 
+/// What every move restores: the en-passant square and castling rights it
+/// replaced.
 #[derive(Clone, Copy)]
 pub struct Undo {
-    captured: Option<(Square, Piece)>,
     prev_ep: EpCaptureSquare,
     prev_castling: RtCastling,
+}
+
+/// A capture's undo also holds the captured piece. Only capture flags produce
+/// one, so unmake never has to ask whether something was captured. The square
+/// follows from the move (`to`, or behind it for en passant) and isn't stored.
+#[derive(Clone, Copy)]
+pub struct CaptureUndo {
+    base: Undo,
+    captured: Piece,
 }
 
 impl Board {
@@ -209,7 +219,7 @@ impl Board {
         self.pieces.put_piece(sq, piece, &mut ());
     }
 
-    fn begin_move(&mut self, captured: Option<(Square, Piece)>, from: Square, us: Color) -> Undo {
+    fn begin_move(&mut self, from: Square, us: Color) -> Undo {
         let prev_ep = self.ep_square;
         let prev_castling = self.castling;
         self.ep_square = EpCaptureSquare::none();
@@ -219,11 +229,7 @@ impl Board {
         // `forfeit_captured_rook`.)
         self.castling.forfeit_on_leave(from, us);
 
-        Undo {
-            captured,
-            prev_ep,
-            prev_castling,
-        }
+        Undo { prev_ep, prev_castling }
     }
 
     fn end_move(&mut self, undo: Undo) {
@@ -372,6 +378,25 @@ impl Default for Board {
     }
 }
 
+/// The square `dir` away from `sq`, by arithmetic instead of shifting a
+/// bitboard and searching it for the bit.
+///
+/// # Safety
+/// The result must be on the board: `sq` was reached from an on-board square
+/// by stepping `-dir` (a shift that dropped no bit).
+const unsafe fn offset(sq: Square, dir: CompassRose) -> Square {
+    // SAFETY: the caller guarantees the result is on the board.
+    unsafe { Square::from_v(sq.v().wrapping_add_signed(dir.v())) }
+}
+
+/// Where the pawn captured en passant stands: one step behind `to`, the
+/// capturing pawn's landing square.
+fn ep_capture_square(to: Square, us: Color) -> Square {
+    // SAFETY: `to` is the en-passant target on rank 3 or 6, so one step
+    // back toward the capturer's own side stays on the board.
+    unsafe { offset(to, pawn_utils::single_step(us).neg()) }
+}
+
 pub trait MoveFlag {
     /// The castling state after a move carrying this flag is played.
     type ApplyCastling<C: Castling, T: Turn>: Castling;
@@ -379,8 +404,12 @@ pub trait MoveFlag {
     /// The en-passant state after this move.
     type ApplyEp: EpSquare;
 
-    fn make(board: &mut Board, from: Square, to: Square, us: Color) -> Undo;
-    fn unmake(board: &mut Board, from: Square, to: Square, us: Color, undo: Undo);
+    /// What `make` hands back for `unmake`: `CaptureUndo` for captures, `Undo`
+    /// otherwise.
+    type Undo: Copy;
+
+    fn make(board: &mut Board, from: Square, to: Square, us: Color) -> Self::Undo;
+    fn unmake(board: &mut Board, from: Square, to: Square, us: Color, undo: Self::Undo);
 }
 
 mod move_flags {
@@ -406,8 +435,9 @@ mod move_flags {
     impl MoveFlag for Quiet {
         type ApplyCastling<C: Castling, T: Turn> = C;
         type ApplyEp = ep_squares::None;
+        type Undo = Undo;
         fn make(board: &mut Board, from: Square, to: Square, us: Color) -> Undo {
-            let undo = board.begin_move(None, from, us);
+            let undo = board.begin_move(from, us);
             board.move_piece(from, to);
             undo
         }
@@ -420,8 +450,9 @@ mod move_flags {
     impl MoveFlag for DoublePawnPush {
         type ApplyCastling<C: Castling, T: Turn> = C;
         type ApplyEp = ep_squares::Some;
+        type Undo = Undo;
         fn make(board: &mut Board, from: Square, to: Square, us: Color) -> Undo {
-            let undo = board.begin_move(None, from, us);
+            let undo = board.begin_move(from, us);
             board.move_piece(from, to);
             // SAFETY: if the input move is a double pawn push, this is correct. The
             // capture square is the doubled pawn's destination square.
@@ -437,73 +468,72 @@ mod move_flags {
     impl MoveFlag for Capture {
         type ApplyCastling<C: Castling, T: Turn> = C;
         type ApplyEp = ep_squares::None;
-        fn make(board: &mut Board, from: Square, to: Square, us: Color) -> Undo {
+        type Undo = CaptureUndo;
+        fn make(board: &mut Board, from: Square, to: Square, us: Color) -> CaptureUndo {
             let captured = board.remove_piece(to);
-            let undo = board.begin_move(Some((to, captured)), from, us);
+            let base = board.begin_move(from, us);
             board.move_piece(from, to);
-            undo
+            CaptureUndo { base, captured }
         }
-        fn unmake(board: &mut Board, from: Square, to: Square, _us: Color, undo: Undo) {
+        fn unmake(board: &mut Board, from: Square, to: Square, _us: Color, undo: CaptureUndo) {
             board.move_piece(to, from);
-            let (sq, cap) = undo.captured.unwrap();
-            board.put_piece(sq, cap);
-            board.end_move(undo);
+            board.put_piece(to, undo.captured);
+            board.end_move(undo.base);
         }
     }
 
     impl MoveFlag for CaptureRookQueenside {
         type ApplyCastling<C: Castling, T: Turn> = C::Take_Q<T::Next>;
         type ApplyEp = ep_squares::None;
-        fn make(board: &mut Board, from: Square, to: Square, us: Color) -> Undo {
+        type Undo = CaptureUndo;
+        fn make(board: &mut Board, from: Square, to: Square, us: Color) -> CaptureUndo {
             let captured = board.remove_piece(to);
-            let undo = board.begin_move(Some((to, captured)), from, us);
+            let base = board.begin_move(from, us);
             let them = !us;
             board.castling.set_false(QUEEN_SIDE, them);
             board.move_piece(from, to);
-            undo
+            CaptureUndo { base, captured }
         }
-        fn unmake(board: &mut Board, from: Square, to: Square, _us: Color, undo: Undo) {
+        fn unmake(board: &mut Board, from: Square, to: Square, _us: Color, undo: CaptureUndo) {
             board.move_piece(to, from);
-            let (sq, cap) = undo.captured.unwrap();
-            board.put_piece(sq, cap);
-            board.end_move(undo);
+            board.put_piece(to, undo.captured);
+            board.end_move(undo.base);
         }
     }
 
     impl MoveFlag for CaptureRookKingside {
         type ApplyCastling<C: Castling, T: Turn> = C::Take_K<T::Next>;
         type ApplyEp = ep_squares::None;
-        fn make(board: &mut Board, from: Square, to: Square, us: Color) -> Undo {
+        type Undo = CaptureUndo;
+        fn make(board: &mut Board, from: Square, to: Square, us: Color) -> CaptureUndo {
             let captured = board.remove_piece(to);
-            let undo = board.begin_move(Some((to, captured)), from, us);
+            let base = board.begin_move(from, us);
             let them = !us;
             board.castling.set_false(KING_SIDE, them);
             board.move_piece(from, to);
-            undo
+            CaptureUndo { base, captured }
         }
-        fn unmake(board: &mut Board, from: Square, to: Square, _us: Color, undo: Undo) {
+        fn unmake(board: &mut Board, from: Square, to: Square, _us: Color, undo: CaptureUndo) {
             board.move_piece(to, from);
-            let (sq, cap) = undo.captured.unwrap();
-            board.put_piece(sq, cap);
-            board.end_move(undo);
+            board.put_piece(to, undo.captured);
+            board.end_move(undo.base);
         }
     }
 
     impl MoveFlag for EnPassant {
         type ApplyCastling<C: Castling, T: Turn> = C;
         type ApplyEp = ep_squares::None;
-        fn make(board: &mut Board, from: Square, to: Square, us: Color) -> Undo {
-            let cap_sq = pawn_utils::backward(Bitboard::from(to), pawn_utils::single_step(us)).lsb().unwrap();
-            let captured = board.remove_piece(cap_sq);
-            let undo = board.begin_move(Some((cap_sq, captured)), from, us);
+        type Undo = CaptureUndo;
+        fn make(board: &mut Board, from: Square, to: Square, us: Color) -> CaptureUndo {
+            let captured = board.remove_piece(ep_capture_square(to, us));
+            let base = board.begin_move(from, us);
             board.move_piece(from, to);
-            undo
+            CaptureUndo { base, captured }
         }
-        fn unmake(board: &mut Board, from: Square, to: Square, _us: Color, undo: Undo) {
+        fn unmake(board: &mut Board, from: Square, to: Square, us: Color, undo: CaptureUndo) {
             board.move_piece(to, from);
-            let (sq, cap) = undo.captured.unwrap();
-            board.put_piece(sq, cap);
-            board.end_move(undo);
+            board.put_piece(ep_capture_square(to, us), undo.captured);
+            board.end_move(undo.base);
         }
     }
 
@@ -512,8 +542,9 @@ mod move_flags {
             impl MoveFlag for $flag {
                 type ApplyCastling<C: Castling, T: Turn> = C;
                 type ApplyEp = ep_squares::None;
+                type Undo = Undo;
                 fn make(board: &mut Board, from: Square, to: Square, us: Color) -> Undo {
-                    let undo = board.begin_move(None, from, us);
+                    let undo = board.begin_move(from, us);
                     board.remove_piece(from);
                     board.put_piece(to, Piece::from((us, $pt)));
                     undo
@@ -536,21 +567,21 @@ mod move_flags {
             impl MoveFlag for $flag {
                 type ApplyCastling<C: Castling, T: Turn> = C;
                 type ApplyEp = ep_squares::None;
-                fn make(board: &mut Board, from: Square, to: Square, us: Color) -> Undo {
+                type Undo = CaptureUndo;
+                fn make(board: &mut Board, from: Square, to: Square, us: Color) -> CaptureUndo {
                     let captured = board.remove_piece(to);
-                    let undo = board.begin_move(Some((to, captured)), from, us);
+                    let base = board.begin_move(from, us);
                     // A promoting pawn may capture a rook still on its home square.
                     board.forfeit_captured_rook(to, us);
                     board.remove_piece(from);
                     board.put_piece(to, Piece::from((us, $pt)));
-                    undo
+                    CaptureUndo { base, captured }
                 }
-                fn unmake(board: &mut Board, from: Square, to: Square, us: Color, undo: Undo) {
+                fn unmake(board: &mut Board, from: Square, to: Square, us: Color, undo: CaptureUndo) {
                     board.remove_piece(to);
                     board.put_piece(from, Piece::from((us, piece_type::PAWN)));
-                    let (sq, cap) = undo.captured.unwrap();
-                    board.put_piece(sq, cap);
-                    board.end_move(undo);
+                    board.put_piece(to, undo.captured);
+                    board.end_move(undo.base);
                 }
             }
         };
@@ -563,9 +594,10 @@ mod move_flags {
     impl MoveFlag for KingCastle {
         type ApplyCastling<C: Castling, T: Turn> = <<C as Castling>::Take_K<T> as Castling>::Take_Q<T>;
         type ApplyEp = ep_squares::None;
+        type Undo = Undo;
         fn make(board: &mut Board, from: Square, to: Square, us: Color) -> Undo {
             let rank = castling_utils::castling_rank(us);
-            let undo = board.begin_move(None, from, us);
+            let undo = board.begin_move(from, us);
             board.move_piece(from, to);
             board.move_piece(Square::from((files::H, rank)), Square::from((files::F, rank)));
             undo
@@ -581,9 +613,10 @@ mod move_flags {
     impl MoveFlag for QueenCastle {
         type ApplyCastling<C: Castling, T: Turn> = <<C as Castling>::Take_K<T> as Castling>::Take_Q<T>;
         type ApplyEp = ep_squares::None;
+        type Undo = Undo;
         fn make(board: &mut Board, from: Square, to: Square, us: Color) -> Undo {
             let rank = castling_utils::castling_rank(us);
-            let undo = board.begin_move(None, from, us);
+            let undo = board.begin_move(from, us);
             board.move_piece(from, to);
             board.move_piece(Square::from((files::A, rank)), Square::from((files::D, rank)));
             undo
@@ -626,7 +659,11 @@ impl<'a, 'id, T, C, Ep> Pos<'a, 'id, T, C, Ep> {
 }
 
 impl<'a, 'id, T: Turn, C: Castling, Ep: EpSquare> Pos<'a, 'id, T, C, Ep> {
-    fn make_move<M: Move>(&self, m: M, token: &mut GhostToken<'id>) -> (Pos<'a, 'id, T::Next, C::Next<M, T>, Ep::Next<M>>, Undo) {
+    fn make_move<M: Move>(
+        &self,
+        m: M,
+        token: &mut GhostToken<'id>,
+    ) -> (Pos<'a, 'id, T::Next, C::Next<M, T>, Ep::Next<M>>, <M::Flag as MoveFlag>::Undo) {
         let board = &mut self.board.borrow_mut(token).0;
         let undo = <M::Flag as MoveFlag>::make(board, m.from(), m.to(), T::COLOR);
         (
@@ -640,7 +677,7 @@ impl<'a, 'id, T: Turn, C: Castling, Ep: EpSquare> Pos<'a, 'id, T, C, Ep> {
         )
     }
 
-    fn unmake_move<M: Move>(&self, m: M, undo: Undo, token: &mut GhostToken<'id>) {
+    fn unmake_move<M: Move>(&self, m: M, undo: <M::Flag as MoveFlag>::Undo, token: &mut GhostToken<'id>) {
         let board = &mut self.board.borrow_mut(token).0;
         // `T` is the side to move after the move was made, so the mover is the previous side.
         <M::Flag as MoveFlag>::unmake(board, m.from(), m.to(), T::Prev::COLOR, undo);
@@ -813,7 +850,8 @@ where
     let (quiet_mask, capture_mask) = match n_checkers {
         0 => (s.empty, s.them_bb),
         1 => {
-            let checker = s.checkers.lsb().unwrap();
+            // SAFETY: this arm is `n_checkers == 1`.
+            let checker = unsafe { s.checkers.lsb().unwrap_unchecked() };
             (Bitboard::between(s.king_sq, checker), s.checkers)
         }
         _ => (Bitboard::empty(), Bitboard::empty()),
@@ -950,7 +988,8 @@ where
             macro_rules! emit_shift {
                 ($flag:ty, $to_bb:expr, $dir:expr) => {
                     for_each_or_count!($to_bb, 1, to => {
-                        let from = pawn_utils::backward(Bitboard::from(to), $dir).lsb().unwrap();
+                        // SAFETY: `to` is a shift of an on-board pawn by `$dir`.
+                        let from = unsafe { offset(to, $dir.neg()) };
                         emit!($flag, from, to);
                     });
                 };
@@ -961,7 +1000,8 @@ where
 
             // Single pushes (promoting).
             for_each_or_count!(pawn_utils::forward(unpinned & promo_pawns, step) & quiet_mask, 4, to => {
-                let from = pawn_utils::backward(Bitboard::from(to), step).lsb().unwrap();
+                // SAFETY: `to` is a shift of an on-board pawn by `step`.
+                let from = unsafe { offset(to, step.neg()) };
                 emit!(move_flags::PromotionKnight, from, to);
                 emit!(move_flags::PromotionBishop, from, to);
                 emit!(move_flags::PromotionRook, from, to);
@@ -987,14 +1027,16 @@ where
 
             // Captures (promoting).
             for_each_or_count!(pawn_utils::forward((unpinned & promo_pawns) & !a_file, west) & capture_mask, 4, to => {
-                let from = pawn_utils::backward(Bitboard::from(to), west).lsb().unwrap();
+                // SAFETY: `to` is a shift of an on-board pawn by `west`.
+                let from = unsafe { offset(to, west.neg()) };
                 emit!(move_flags::CapturePromotionKnight, from, to);
                 emit!(move_flags::CapturePromotionBishop, from, to);
                 emit!(move_flags::CapturePromotionRook, from, to);
                 emit!(move_flags::CapturePromotionQueen, from, to);
             });
             for_each_or_count!(pawn_utils::forward((unpinned & promo_pawns) & !h_file, east) & capture_mask, 4, to => {
-                let from = pawn_utils::backward(Bitboard::from(to), east).lsb().unwrap();
+                // SAFETY: `to` is a shift of an on-board pawn by `east`.
+                let from = unsafe { offset(to, east.neg()) };
                 emit!(move_flags::CapturePromotionKnight, from, to);
                 emit!(move_flags::CapturePromotionBishop, from, to);
                 emit!(move_flags::CapturePromotionRook, from, to);
@@ -1093,7 +1135,9 @@ where
             // SAFETY: we only enter this path if Ep is AVAILABLE.
             let cap = unsafe { s.ep_capture.v().unwrap_unchecked() };
             let tgt_bb = pawn_utils::forward(Bitboard::from(cap), step);
-            let tgt = tgt_bb.lsb().unwrap();
+            // SAFETY: `cap` is on rank 4 or 5 (checked by `LegalBoard::parse`),
+            // so one step forward stays on the board.
+            let tgt = unsafe { offset(cap, step) };
             let ep_from = pawn_utils::backward(pawn_utils::forward(pawns & !a_file, west) & tgt_bb, west)
                 | pawn_utils::backward(pawn_utils::forward(pawns & !h_file, east) & tgt_bb, east);
             for from in ep_from {
