@@ -77,6 +77,8 @@ pub const trait Castling {
     fn has_color<T: Turn>() -> bool {
         if T::COLOR == WHITE { Self::has_w() } else { Self::has_b() }
     }
+    fn has_k<T: Turn>() -> bool { Self::RIGHTS.is_true(KING_SIDE, T::COLOR) }
+    fn has_q<T: Turn>() -> bool { Self::RIGHTS.is_true(QUEEN_SIDE, T::COLOR) }
 
     type Take_Q<T: Turn>: Castling;
     type Take_K<T: Turn>: Castling;
@@ -628,6 +630,58 @@ mod move_flags {
             board.end_move(undo);
         }
     }
+
+    // Wrappers that drop castling rights from the type-level `C` on top of
+    // the wrapped flag, so `C` stays exact: a right is in `C` iff its king and
+    // rook never left home and the rook wasn't captured. The board update is
+    // the wrapped flag's.
+    macro_rules! delegate_to_wrapped {
+        () => {
+            type ApplyEp = F::ApplyEp;
+            type Undo = F::Undo;
+            fn make(board: &mut Board, from: Square, to: Square, us: Color) -> Self::Undo {
+                F::make(board, from, to, us)
+            }
+            fn unmake(board: &mut Board, from: Square, to: Square, us: Color, undo: Self::Undo) {
+                F::unmake(board, from, to, us, undo)
+            }
+        };
+    }
+
+    /// A king move: the mover loses both rights.
+    pub struct KingMove<F>(PhantomData<F>);
+    impl<F: MoveFlag> MoveFlag for KingMove<F> {
+        type ApplyCastling<C: Castling, T: Turn> = <<F::ApplyCastling<C, T> as Castling>::Take_K<T> as Castling>::Take_Q<T>;
+        delegate_to_wrapped!();
+    }
+
+    /// The kingside rook leaving its home square: the mover loses that right.
+    pub struct RookLeavesK<F>(PhantomData<F>);
+    impl<F: MoveFlag> MoveFlag for RookLeavesK<F> {
+        type ApplyCastling<C: Castling, T: Turn> = <F::ApplyCastling<C, T> as Castling>::Take_K<T>;
+        delegate_to_wrapped!();
+    }
+
+    /// The queenside rook leaving its home square: the mover loses that right.
+    pub struct RookLeavesQ<F>(PhantomData<F>);
+    impl<F: MoveFlag> MoveFlag for RookLeavesQ<F> {
+        type ApplyCastling<C: Castling, T: Turn> = <F::ApplyCastling<C, T> as Castling>::Take_Q<T>;
+        delegate_to_wrapped!();
+    }
+
+    /// A promotion capturing the opponent's kingside home rook.
+    pub struct TakesRookK<F>(PhantomData<F>);
+    impl<F: MoveFlag> MoveFlag for TakesRookK<F> {
+        type ApplyCastling<C: Castling, T: Turn> = <F::ApplyCastling<C, T> as Castling>::Take_K<T::Next>;
+        delegate_to_wrapped!();
+    }
+
+    /// A promotion capturing the opponent's queenside home rook.
+    pub struct TakesRookQ<F>(PhantomData<F>);
+    impl<F: MoveFlag> MoveFlag for TakesRookQ<F> {
+        type ApplyCastling<C: Castling, T: Turn> = <F::ApplyCastling<C, T> as Castling>::Take_Q<T::Next>;
+        delegate_to_wrapped!();
+    }
 }
 
 pub struct Pos<'a, 'id, Turn, Castling, EpSquare> {
@@ -896,8 +950,18 @@ where
     }
 
     // Emit captures, routing home-rook captures to their dedicated flags.
+    // `$wrap` wraps every flag, for the moves of a king or home rook.
     macro_rules! emit_captures {
-        ($from:expr, $captures:expr) => {{
+        ($from:expr, $captures:expr) => {
+            emit_captures!(@flags $from, $captures, move_flags::Capture, move_flags::CaptureRookQueenside, move_flags::CaptureRookKingside)
+        };
+        ($from:expr, $captures:expr, $wrap:ident) => {
+            emit_captures!(@flags $from, $captures,
+                move_flags::$wrap<move_flags::Capture>,
+                move_flags::$wrap<move_flags::CaptureRookQueenside>,
+                move_flags::$wrap<move_flags::CaptureRookKingside>)
+        };
+        (@flags $from:expr, $captures:expr, $cap:ty, $cap_q:ty, $cap_k:ty) => {{
             let caps = $captures;
             if V::BULK {
                 acc = visitor.add_count(acc, caps.pop_cnt());
@@ -906,16 +970,40 @@ where
                 let k = caps & rook_k_bb;
                 let plain = caps & !(rook_q_bb | rook_k_bb);
                 for t in plain {
-                    emit!(move_flags::Capture, $from, t);
+                    emit!($cap, $from, t);
                 }
                 for t in q {
-                    emit!(move_flags::CaptureRookQueenside, $from, t);
+                    emit!($cap_q, $from, t);
                 }
                 for t in k {
-                    emit!(move_flags::CaptureRookKingside, $from, t);
+                    emit!($cap_k, $from, t);
                 }
             }
         }};
+    }
+
+    // The four promotion captures, routing the capture of a home rook to flags
+    // that drop the opponent's right from `C`.
+    macro_rules! emit_capture_promos {
+        ($from:expr, $to:expr) => {{
+            let (from, to) = ($from, $to);
+            if !(Bitboard::from(to) & rook_q_bb).is_empty() {
+                emit_capture_promos!(@four from, to, TakesRookQ);
+            } else if !(Bitboard::from(to) & rook_k_bb).is_empty() {
+                emit_capture_promos!(@four from, to, TakesRookK);
+            } else {
+                emit!(move_flags::CapturePromotionKnight, from, to);
+                emit!(move_flags::CapturePromotionBishop, from, to);
+                emit!(move_flags::CapturePromotionRook, from, to);
+                emit!(move_flags::CapturePromotionQueen, from, to);
+            }
+        }};
+        (@four $from:expr, $to:expr, $wrap:ident) => {
+            emit!(move_flags::$wrap<move_flags::CapturePromotionKnight>, $from, $to);
+            emit!(move_flags::$wrap<move_flags::CapturePromotionBishop>, $from, $to);
+            emit!(move_flags::$wrap<move_flags::CapturePromotionRook>, $from, $to);
+            emit!(move_flags::$wrap<move_flags::CapturePromotionQueen>, $from, $to);
+        };
     }
 
     // Non-king pieces (no moves resolve a double check).
@@ -937,19 +1025,41 @@ where
 
         // Rook-like sliders (rooks + queens).
         // TODO: deduplicate the pin_mask computation for the queens
-        let r_n_q = s.us[3] | s.us[4];
-        for from in r_n_q {
-            let from_bb = Bitboard::from(from);
-            let mask = pin_mask(from, from_bb, s.blockers, s.king_sq);
-            let targets = rook::Rook::lookup_attacks(from, s.occ) & mask;
+        macro_rules! rook_like_moves {
+            ($from_set:expr, $quiet:ty $(, $wrap:ident)?) => {
+                for from in $from_set {
+                    let from_bb = Bitboard::from(from);
+                    let mask = pin_mask(from, from_bb, s.blockers, s.king_sq);
+                    let targets = rook::Rook::lookup_attacks(from, s.occ) & mask;
 
-            let quiets = targets & quiet_mask;
-            for_each_or_count!(quiets, 1, to => {
-                emit!(move_flags::Quiet, from, to);
-            });
+                    let quiets = targets & quiet_mask;
+                    for_each_or_count!(quiets, 1, to => {
+                        emit!($quiet, from, to);
+                    });
 
-            emit_captures!(from, targets & capture_mask);
+                    emit_captures!(from, targets & capture_mask $(, $wrap)?);
+                }
+            };
         }
+        // With `C` exact, a right in `C` means its rook still stands on its home
+        // square, and that rook's moves drop the right. Both sets are compile-time
+        // empty when `C` has no right for us, and for a BULK visitor, which only
+        // counts and so keeps the single loop.
+        let own_rank = castling_utils::castling_rank(us);
+        let home_rook_k = if !V::BULK && C::has_k::<T>() {
+            Bitboard::from(Square::from((files::H, own_rank)))
+        } else {
+            Bitboard::empty()
+        };
+        let home_rook_q = if !V::BULK && C::has_q::<T>() {
+            Bitboard::from(Square::from((files::A, own_rank)))
+        } else {
+            Bitboard::empty()
+        };
+        debug_assert!((s.us[3] & (home_rook_k | home_rook_q)) == (home_rook_k | home_rook_q));
+        rook_like_moves!((s.us[3] | s.us[4]) & !(home_rook_k | home_rook_q), move_flags::Quiet);
+        rook_like_moves!(home_rook_k, move_flags::RookLeavesK<move_flags::Quiet>, RookLeavesK);
+        rook_like_moves!(home_rook_q, move_flags::RookLeavesQ<move_flags::Quiet>, RookLeavesQ);
 
         // Bishop-like sliders (bishops + queens).
         let b_n_q = s.us[2] | s.us[4];
@@ -1029,18 +1139,12 @@ where
             for_each_or_count!(pawn_utils::forward((unpinned & promo_pawns) & !a_file, west) & capture_mask, 4, to => {
                 // SAFETY: `to` is a shift of an on-board pawn by `west`.
                 let from = unsafe { offset(to, west.neg()) };
-                emit!(move_flags::CapturePromotionKnight, from, to);
-                emit!(move_flags::CapturePromotionBishop, from, to);
-                emit!(move_flags::CapturePromotionRook, from, to);
-                emit!(move_flags::CapturePromotionQueen, from, to);
+                emit_capture_promos!(from, to);
             });
             for_each_or_count!(pawn_utils::forward((unpinned & promo_pawns) & !h_file, east) & capture_mask, 4, to => {
                 // SAFETY: `to` is a shift of an on-board pawn by `east`.
                 let from = unsafe { offset(to, east.neg()) };
-                emit!(move_flags::CapturePromotionKnight, from, to);
-                emit!(move_flags::CapturePromotionBishop, from, to);
-                emit!(move_flags::CapturePromotionRook, from, to);
-                emit!(move_flags::CapturePromotionQueen, from, to);
+                emit_capture_promos!(from, to);
             });
 
             // Pinned pawns: restrict every move to the pin ray.
@@ -1074,10 +1178,7 @@ where
                 let caps = pawn::lookup_attacks(from, us) & capture_mask & mask;
                 for_each_or_count!(caps, if promo { 4 } else { 1 }, to => {
                     if promo {
-                        emit!(move_flags::CapturePromotionKnight, from, to);
-                        emit!(move_flags::CapturePromotionBishop, from, to);
-                        emit!(move_flags::CapturePromotionRook, from, to);
-                        emit!(move_flags::CapturePromotionQueen, from, to);
+                        emit_capture_promos!(from, to);
                     } else {
                         emit!(move_flags::Capture, from, to);
                     }
@@ -1115,10 +1216,7 @@ where
                 let caps = pawn::lookup_attacks(from, us) & capture_mask & mask;
                 for_each_or_count!(caps, if promo { 4 } else { 1 }, to => {
                     if promo {
-                        emit!(move_flags::CapturePromotionKnight, from, to);
-                        emit!(move_flags::CapturePromotionBishop, from, to);
-                        emit!(move_flags::CapturePromotionRook, from, to);
-                        emit!(move_flags::CapturePromotionQueen, from, to);
+                        emit_capture_promos!(from, to);
                     } else {
                         emit!(move_flags::Capture, from, to);
                     }
@@ -1163,11 +1261,13 @@ where
     // empty, castling has to test f1/d1 (f8/d8) anyway, so that square is
     // taken out of the king loop and tested once below, for both the king
     // move there and the castle. The loop itself stays untouched.
-    // todo: also most of this can be optimized away by keeping track of castling at comp time.
-    // Rights are tracked at runtime in `Board::castling` and cleared when a
-    // king or rook moves (or an enemy rook is captured on its home square).
-    // So a set right implies king and rook on their home squares:
-    // `LegalBoard::parse` checks that at the root, and the clearing keeps it.
+    // The type-level `C` is exact: king moves, home-rook moves and captures of
+    // a home rook all carry flags that drop the right. So the castling gate is
+    // a compile-time constant, and a right in `C` implies king and rook on
+    // their home squares (`LegalBoard::parse` checks that at the root). The
+    // runtime `Board::castling` tracks the same rights; debug builds check
+    // that they agree.
+    debug_assert_eq!(s.castling.v(), C::RIGHTS.v());
     let occ_no_king = s.occ & !Bitboard::from(s.king_sq);
     let rank = castling_utils::castling_rank(us);
     let home_king = Square::from((files::E, rank));
@@ -1176,10 +1276,8 @@ where
     let d = Square::from((files::D, rank));
     let c = Square::from((files::C, rank));
     let b = Square::from((files::B, rank));
-    let may_castle = n_checkers == 0 && C::has_color::<T>();
-    let castle_k = may_castle && s.castling.is_true(KING_SIDE, us) && ((Bitboard::from(f) | Bitboard::from(g)) & s.occ).is_empty();
-    let castle_q =
-        may_castle && s.castling.is_true(QUEEN_SIDE, us) && ((Bitboard::from(d) | Bitboard::from(c) | Bitboard::from(b)) & s.occ).is_empty();
+    let castle_k = C::has_k::<T>() && n_checkers == 0 && ((Bitboard::from(f) | Bitboard::from(g)) & s.occ).is_empty();
+    let castle_q = C::has_q::<T>() && n_checkers == 0 && ((Bitboard::from(d) | Bitboard::from(c) | Bitboard::from(b)) & s.occ).is_empty();
     let peeled = if castle_k { Bitboard::from(f) } else { Bitboard::empty() } | if castle_q { Bitboard::from(d) } else { Bitboard::empty() };
 
     // King moves
@@ -1188,18 +1286,18 @@ where
         let quiets = targets & s.empty & !peeled;
         for to in quiets {
             if attackers_to(to, occ_no_king, !us, &s.enemy).is_empty() {
-                emit!(move_flags::Quiet, s.king_sq, to);
+                emit!(move_flags::KingMove<move_flags::Quiet>, s.king_sq, to);
             }
         }
         let captures = targets & s.them_bb;
         for to in captures {
             if attackers_to(to, occ_no_king, !us, &s.enemy).is_empty() {
                 if !(Bitboard::from(to) & rook_q_bb).is_empty() {
-                    emit!(move_flags::CaptureRookQueenside, s.king_sq, to);
+                    emit!(move_flags::KingMove<move_flags::CaptureRookQueenside>, s.king_sq, to);
                 } else if !(Bitboard::from(to) & rook_k_bb).is_empty() {
-                    emit!(move_flags::CaptureRookKingside, s.king_sq, to);
+                    emit!(move_flags::KingMove<move_flags::CaptureRookKingside>, s.king_sq, to);
                 } else {
-                    emit!(move_flags::Capture, s.king_sq, to);
+                    emit!(move_flags::KingMove<move_flags::Capture>, s.king_sq, to);
                 }
             }
         }
@@ -1209,7 +1307,7 @@ where
     if castle_k {
         debug_assert!(s.king_sq == home_king && !(s.us[3] & Bitboard::from(Square::from((files::H, rank)))).is_empty());
         if attackers_to(f, occ_no_king, !us, &s.enemy).is_empty() {
-            emit!(move_flags::Quiet, s.king_sq, f);
+            emit!(move_flags::KingMove<move_flags::Quiet>, s.king_sq, f);
             if attackers_to(g, occ_no_king, !us, &s.enemy).is_empty() {
                 emit!(move_flags::KingCastle, s.king_sq, g);
             }
@@ -1218,7 +1316,7 @@ where
     if castle_q {
         debug_assert!(s.king_sq == home_king && !(s.us[3] & Bitboard::from(Square::from((files::A, rank)))).is_empty());
         if attackers_to(d, occ_no_king, !us, &s.enemy).is_empty() {
-            emit!(move_flags::Quiet, s.king_sq, d);
+            emit!(move_flags::KingMove<move_flags::Quiet>, s.king_sq, d);
             if attackers_to(c, occ_no_king, !us, &s.enemy).is_empty() {
                 emit!(move_flags::QueenCastle, s.king_sq, c);
             }
