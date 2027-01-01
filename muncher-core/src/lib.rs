@@ -2,7 +2,6 @@
 #![allow(non_camel_case_types)]
 #![feature(const_trait_impl)]
 #![feature(const_cmp)]
-#![feature(const_ops)]
 #![feature(const_convert)]
 
 use engine::core::{
@@ -833,26 +832,9 @@ fn attackers_to(to: Square, occ: Bitboard, by: Color, p: &[Bitboard; 6]) -> Bitb
         | (pawn::lookup_attacks(to, !by) & p[0])
 }
 
-/// If `sq` is pinned against our king, restrict it to the pin ray; otherwise allow
-/// everything.
-const fn pin_mask(sq: Square, sq_bb: Bitboard, blockers: Bitboard, king_sq: Square) -> Bitboard {
-    debug_assert!(sq_bb == Bitboard::from(sq));
-
-    if (Bitboard::from(sq) & blockers).is_empty() {
-        Bitboard::full()
-    } else {
-        Bitboard::ray(sq, king_sq)
-    }
-}
-
 /// With more king targets than this, `fold_moves` builds one enemy attack map
 /// instead of testing each target. Chosen by benchmarking.
 const KING_TARGETS_TESTED_ONE_BY_ONE: u32 = 2;
-
-/// The batch pawn generator only pays off once the side to move has at least
-/// this many pawns; below it, the per-pawn loop is cheaper (the batch path has a
-/// fixed per-node bitboard overhead). Chosen by benchmarking.
-const PAWN_BATCH_THRESHOLD: u32 = 4;
 
 fn fold_moves<'a, 'id, T: Turn, C: Castling, Ep: EpSquare, B, V>(
     pos: Pos<'a, 'id, T, C, Ep>,
@@ -872,6 +854,10 @@ where
         enemy: [Bitboard; 6],
         king_sq: Square,
         checkers: Bitboard,
+        /// Pin lines along ranks and files, and along diagonals.
+        pin_hv: Bitboard,
+        pin_d12: Bitboard,
+        /// Both; only our pinned pieces matter in it.
         blockers: Bitboard,
         ep_capture: EpCaptureSquare,
     }
@@ -904,16 +890,23 @@ where
             checkers |= bishop::Bishop::lookup_attacks(king_sq, occ) & bishop_lines;
         }
 
-        // X-ray blockers (pinned pieces).
-        let x_ray = rook_lines | bishop_lines;
-        let mut blockers = Bitboard::empty();
-        let mut xb = x_ray;
-        while let Some(x) = xb.pop_lsb() {
-            let between = Bitboard::between(x, king_sq);
-            if (occ & between).pop_cnt() == 1 {
-                blockers |= between;
+        // Pins, one mask per kind of line: each holds the squares between a
+        // pinner and the king plus the pinner itself, i.e. where a piece
+        // pinned on that line may still go. Knowing the kind of line lets a
+        // piece that can't move along it (a rook on a diagonal, a pushing
+        // pawn on a rank) be ruled out with one mask.
+        let pin_line = |lines: Bitboard| {
+            let mut pins = Bitboard::empty();
+            for x in lines {
+                let between = Bitboard::between(x, king_sq);
+                if (occ & between).pop_cnt() == 1 {
+                    pins |= between | Bitboard::from(x);
+                }
             }
-        }
+            pins
+        };
+        let pin_hv = pin_line(rook_lines);
+        let pin_d12 = pin_line(bishop_lines);
 
         Snapshot {
             occ,
@@ -924,7 +917,9 @@ where
             enemy,
             king_sq,
             checkers,
-            blockers,
+            pin_hv,
+            pin_d12,
+            blockers: pin_hv | pin_d12,
             ep_capture: board.ep_square,
         }
     };
@@ -1078,8 +1073,13 @@ where
         let rook_attacks = |from| rook::Rook::lookup_attacks(from, s.occ);
         let bishop_attacks = |from| bishop::Bishop::lookup_attacks(from, s.occ);
         let queen_attacks = |from| rook_attacks(from) | bishop_attacks(from);
+        // A pinned slider can only move along its pin line, and only if it
+        // moves that way at all: a rook pinned on a diagonal can't move. A
+        // line's pin mask is the rest of that line (no other pin line of the
+        // same kind crosses it), so it is the pinned slider's whole move mask.
         let unpinned = |_| Bitboard::full();
-        let pinned = |from| Bitboard::ray(from, s.king_sq);
+        let on_pin_hv = |_| s.pin_hv;
+        let on_pin_d12 = |_| s.pin_d12;
 
         // With `C` exact, a right in `C` means its rook still stands on its home
         // square, and that rook's moves drop the right. Both sets are compile-time
@@ -1102,7 +1102,7 @@ where
         debug_assert!(((home_rook_k | home_rook_q) & s.blockers).is_empty());
         let rooks = s.us[pt::ROOK] & !(home_rook_k | home_rook_q);
         slider_moves!(rooks & !s.blockers, rook_attacks, unpinned, Rook, move_flags::Quiet<move_flags::Rook>);
-        slider_moves!(rooks & s.blockers, rook_attacks, pinned, Rook, move_flags::Quiet<move_flags::Rook>);
+        slider_moves!(rooks & s.pin_hv, rook_attacks, on_pin_hv, Rook, move_flags::Quiet<move_flags::Rook>);
         slider_moves!(
             home_rook_k,
             rook_attacks,
@@ -1129,167 +1129,102 @@ where
             move_flags::Quiet<move_flags::Bishop>
         );
         slider_moves!(
-            bishops & s.blockers,
+            bishops & s.pin_d12,
             bishop_attacks,
-            pinned,
+            on_pin_d12,
             Bishop,
             move_flags::Quiet<move_flags::Bishop>
         );
 
+        // A pinned queen moves like a rook along a rank or file pin and like a
+        // bishop along a diagonal one; its other attacks could cross the other
+        // kind of pin line, so they're left out.
         let queens = s.us[pt::QUEEN];
         slider_moves!(queens & !s.blockers, queen_attacks, unpinned, Queen, move_flags::Quiet<move_flags::Queen>);
-        slider_moves!(queens & s.blockers, queen_attacks, pinned, Queen, move_flags::Quiet<move_flags::Queen>);
+        slider_moves!(queens & s.pin_hv, rook_attacks, on_pin_hv, Queen, move_flags::Quiet<move_flags::Queen>);
+        slider_moves!(
+            queens & s.pin_d12,
+            bishop_attacks,
+            on_pin_d12,
+            Queen,
+            move_flags::Quiet<move_flags::Queen>
+        );
 
-        // Pawns. With enough pawns, bulk-generate the unpinned ones with
-        // bitboard shifts; below that the fixed shift overhead isn't worth it
-        // and the per-pawn loop is cheaper. En passant is shared (at most two
-        // capturers either way).
-        let pawns = s.us[0];
+        // Pawns, all at once with shifts. A pawn pinned on a diagonal can't
+        // push, and one pinned on a rank or file can't capture; a pinned pawn
+        // that moves must stay on its pin line. No per-pawn loop.
+        let pawns = s.us[pt::PAWN];
         let a_file = Bitboard::from(files::A);
         let h_file = Bitboard::from(files::H);
         let west = pawn_utils::capture(us, compass_rose::WEST);
         let east = pawn_utils::capture(us, compass_rose::EAST);
+        let dstep = pawn_utils::double_step(us);
+        let last_rank = pawn_utils::forward(promo_bb, step);
 
-        if pawns.pop_cnt() >= PAWN_BATCH_THRESHOLD {
-            let pinned = pawns & s.blockers;
-            let unpinned = pawns & !s.blockers;
-            let promo_pawns = pawns & promo_bb;
-            let non_promo = pawns & !promo_bb;
-            let dstep = pawn_utils::double_step(us);
+        // Emit one move per destination square, deriving `from` by shifting
+        // `to` back along `dir`.
+        macro_rules! emit_shift {
+            ($flag:ty, $to_bb:expr, $dir:expr) => {
+                for_each_or_count!($to_bb, 1, to => {
+                    // SAFETY: `to` is a shift of an on-board pawn by `$dir`.
+                    let from = unsafe { offset(to, $dir.neg()) };
+                    emit!($flag, from, to);
+                });
+            };
+        }
 
-            // Emit one move per destination square, deriving `from` by shifting
-            // `to` back along `dir`.
-            macro_rules! emit_shift {
-                ($flag:ty, $to_bb:expr, $dir:expr) => {
-                    for_each_or_count!($to_bb, 1, to => {
-                        // SAFETY: `to` is a shift of an on-board pawn by `$dir`.
-                        let from = unsafe { offset(to, $dir.neg()) };
-                        emit!($flag, from, to);
-                    });
+        // All pawn moves for the pin masks `$pin_hv` and `$pin_d12`. It's expanded
+        // twice below, once with the real masks and once with constant empty
+        // ones, so the pin handling costs nothing when no pawn is pinned (the
+        // usual case), and that's decided once per node.
+        macro_rules! pawn_moves {
+            ($pin_hv:expr, $pin_d12:expr) => {{
+                let (pin_hv, pin_d12): (Bitboard, Bitboard) = ($pin_hv, $pin_d12);
+
+                // Squares a pawn reaches by moving `dir` from `from_set`, keeping
+                // the pawns pinned on that kind of line (`pins`) on it.
+                let pawn_targets = |from_set: Bitboard, dir, pins: Bitboard| {
+                    pawn_utils::forward(from_set & !pins, dir) | (pawn_utils::forward(from_set & pins, dir) & pins)
                 };
-            }
 
-            // Single pushes (non-promoting).
-            emit_shift!(
-                move_flags::Quiet<move_flags::Pawn>,
-                pawn_utils::forward(unpinned & non_promo, step) & quiet_mask,
-                step
-            );
-
-            // Single pushes (promoting).
-            for_each_or_count!(pawn_utils::forward(unpinned & promo_pawns, step) & quiet_mask, 4, to => {
-                // SAFETY: `to` is a shift of an on-board pawn by `step`.
-                let from = unsafe { offset(to, step.neg()) };
-                emit!(move_flags::Promotion<move_flags::Knight>, from, to);
-                emit!(move_flags::Promotion<move_flags::Bishop>, from, to);
-                emit!(move_flags::Promotion<move_flags::Rook>, from, to);
-                emit!(move_flags::Promotion<move_flags::Queen>, from, to);
-            });
-
-            // Double pushes: the middle square just needs to be empty; the
-            // destination must satisfy the quiet/block mask.
-            let dbl_from = (unpinned & start_bb) & !pawn_utils::backward(s.occ, step);
-            emit_shift!(move_flags::DoublePawnPush, pawn_utils::forward(dbl_from, dstep) & quiet_mask, dstep);
-
-            // Captures (non-promoting): west and east, guarding against file wrap.
-            emit_shift!(
-                move_flags::Capture<move_flags::Pawn>,
-                pawn_utils::forward((unpinned & non_promo) & !a_file, west) & capture_mask,
-                west
-            );
-            emit_shift!(
-                move_flags::Capture<move_flags::Pawn>,
-                pawn_utils::forward((unpinned & non_promo) & !h_file, east) & capture_mask,
-                east
-            );
-
-            // Captures (promoting).
-            for_each_or_count!(pawn_utils::forward((unpinned & promo_pawns) & !a_file, west) & capture_mask, 4, to => {
-                // SAFETY: `to` is a shift of an on-board pawn by `west`.
-                let from = unsafe { offset(to, west.neg()) };
-                emit_capture_promos!(from, to);
-            });
-            for_each_or_count!(pawn_utils::forward((unpinned & promo_pawns) & !h_file, east) & capture_mask, 4, to => {
-                // SAFETY: `to` is a shift of an on-board pawn by `east`.
-                let from = unsafe { offset(to, east.neg()) };
-                emit_capture_promos!(from, to);
-            });
-
-            // Pinned pawns: restrict every move to the pin ray.
-            for from in pinned {
-                let from_bb = Bitboard::from(from);
-                let mask = pin_mask(from, from_bb, s.blockers, s.king_sq);
-                let promo = !(from_bb & promo_bb).is_empty();
-
-                let push = pawn_utils::forward(from_bb, step) & quiet_mask & mask;
-                if let Some(to) = push.lsb() {
-                    if promo {
-                        emit!(move_flags::Promotion<move_flags::Knight>, from, to);
-                        emit!(move_flags::Promotion<move_flags::Bishop>, from, to);
-                        emit!(move_flags::Promotion<move_flags::Rook>, from, to);
-                        emit!(move_flags::Promotion<move_flags::Queen>, from, to);
-                    } else {
-                        emit!(move_flags::Quiet<move_flags::Pawn>, from, to);
-                    }
-                }
-
-                if !(from_bb & start_bb).is_empty() {
-                    let middle = pawn_utils::forward(from_bb, step);
-                    if (middle & s.occ).is_empty() {
-                        let dbl = pawn_utils::forward(middle, step) & quiet_mask & mask;
-                        if let Some(to) = dbl.lsb() {
-                            emit!(move_flags::DoublePawnPush, from, to);
-                        }
-                    }
-                }
-
-                let caps = pawn::lookup_attacks(from, us) & capture_mask & mask;
-                for_each_or_count!(caps, if promo { 4 } else { 1 }, to => {
-                    if promo {
-                        emit_capture_promos!(from, to);
-                    } else {
-                        emit!(move_flags::Capture<move_flags::Pawn>, from, to);
-                    }
+                // Pushes. The single-push squares are needed before the check
+                // mask applies, since a double push only needs the middle square
+                // empty.
+                let single = pawn_targets(pawns & !pin_d12, step, pin_hv) & s.empty;
+                let double = pawn_utils::forward(single & pawn_utils::forward(start_bb, step), step) & s.empty & quiet_mask;
+                let single = single & quiet_mask;
+                emit_shift!(move_flags::Quiet<move_flags::Pawn>, single & !last_rank, step);
+                emit_shift!(move_flags::DoublePawnPush, double, dstep);
+                for_each_or_count!(single & last_rank, 4, to => {
+                    // SAFETY: `to` is a shift of an on-board pawn by `step`.
+                    let from = unsafe { offset(to, step.neg()) };
+                    emit!(move_flags::Promotion<move_flags::Knight>, from, to);
+                    emit!(move_flags::Promotion<move_flags::Bishop>, from, to);
+                    emit!(move_flags::Promotion<move_flags::Rook>, from, to);
+                    emit!(move_flags::Promotion<move_flags::Queen>, from, to);
                 });
-            }
+
+                // Captures, guarding against file wrap.
+                let capturers = pawns & !pin_hv;
+                macro_rules! pawn_captures {
+                    ($dir:expr, $edge:expr) => {{
+                        let targets = pawn_targets(capturers & !$edge, $dir, pin_d12) & capture_mask;
+                        emit_shift!(move_flags::Capture<move_flags::Pawn>, targets & !last_rank, $dir);
+                        for_each_or_count!(targets & last_rank, 4, to => {
+                            // SAFETY: `to` is a shift of an on-board pawn by `$dir`.
+                            let from = unsafe { offset(to, $dir.neg()) };
+                            emit_capture_promos!(from, to);
+                        });
+                    }};
+                }
+                pawn_captures!(west, a_file);
+                pawn_captures!(east, h_file);
+            }};
+        }
+        if (pawns & s.blockers).is_empty() {
+            pawn_moves!(Bitboard::empty(), Bitboard::empty());
         } else {
-            // Few pawns: a per-pawn loop avoids the batch path's fixed overhead.
-            for from in pawns {
-                let from_bb = Bitboard::from(from);
-                let mask = pin_mask(from, from_bb, s.blockers, s.king_sq);
-                let promo = !(from_bb & promo_bb).is_empty();
-
-                let push = pawn_utils::forward(from_bb, step) & quiet_mask & mask;
-                if let Some(to) = push.lsb() {
-                    if promo {
-                        emit!(move_flags::Promotion<move_flags::Knight>, from, to);
-                        emit!(move_flags::Promotion<move_flags::Bishop>, from, to);
-                        emit!(move_flags::Promotion<move_flags::Rook>, from, to);
-                        emit!(move_flags::Promotion<move_flags::Queen>, from, to);
-                    } else {
-                        emit!(move_flags::Quiet<move_flags::Pawn>, from, to);
-                    }
-                }
-
-                if !(from_bb & start_bb).is_empty() {
-                    let middle = pawn_utils::forward(from_bb, step);
-                    if (middle & s.occ).is_empty() {
-                        let dbl = pawn_utils::forward(middle, step) & quiet_mask & mask;
-                        if let Some(to) = dbl.lsb() {
-                            emit!(move_flags::DoublePawnPush, from, to);
-                        }
-                    }
-                }
-
-                let caps = pawn::lookup_attacks(from, us) & capture_mask & mask;
-                for_each_or_count!(caps, if promo { 4 } else { 1 }, to => {
-                    if promo {
-                        emit_capture_promos!(from, to);
-                    } else {
-                        emit!(move_flags::Capture<move_flags::Pawn>, from, to);
-                    }
-                });
-            }
+            pawn_moves!(s.pin_hv, s.pin_d12);
         }
 
         // En passant (pinned or not: the legality simulation below also covers
