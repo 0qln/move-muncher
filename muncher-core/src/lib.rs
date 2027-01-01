@@ -827,6 +827,10 @@ const fn pin_mask(sq: Square, sq_bb: Bitboard, blockers: Bitboard, king_sq: Squa
     }
 }
 
+/// With more king targets than this, `fold_moves` builds one enemy attack map
+/// instead of testing each target. Chosen by benchmarking.
+const KING_TARGETS_TESTED_ONE_BY_ONE: u32 = 2;
+
 /// The batch pawn generator only pays off once the side to move has at least
 /// this many pawns; below it, the per-pawn loop is cheaper (the batch path has a
 /// fixed per-node bitboard overhead). Chosen by benchmarking.
@@ -1263,7 +1267,6 @@ where
     // drop the right. So the castling gate is a compile-time constant, and a
     // right in `C` implies king and rook on their home squares
     // (`LegalBoard::parse` checks that at the root).
-    let occ_no_king = s.occ & !Bitboard::from(s.king_sq);
     let rank = castling_utils::castling_rank(us);
     let home_king = Square::from((files::E, rank));
     let f = Square::from((files::F, rank));
@@ -1271,48 +1274,75 @@ where
     let d = Square::from((files::D, rank));
     let c = Square::from((files::C, rank));
     let b = Square::from((files::B, rank));
-    let castle_k = C::has_k::<T>() && n_checkers == 0 && ((Bitboard::from(f) | Bitboard::from(g)) & s.occ).is_empty();
-    let castle_q = C::has_q::<T>() && n_checkers == 0 && ((Bitboard::from(d) | Bitboard::from(c) | Bitboard::from(b)) & s.occ).is_empty();
-    let peeled = if castle_k { Bitboard::from(f) } else { Bitboard::empty() } | if castle_q { Bitboard::from(d) } else { Bitboard::empty() };
 
-    // King moves
-    {
-        let targets = king::lookup_attacks(s.king_sq) & !s.us_bb;
-        let quiets = targets & s.empty & !peeled;
-        for to in quiets {
-            if attackers_to(to, occ_no_king, !us, &s.enemy).is_empty() {
-                emit!(move_flags::KingMove<move_flags::Quiet>, s.king_sq, to);
+    // King moves and castling. Nothing is tested when the king has no square
+    // to go to: usually it's boxed in by its own pieces, and then there are no
+    // king moves and no castles either (castling needs f1/d1 empty, and those
+    // are king targets). With one target, that square is tested on its own;
+    // with more, one enemy attack map is cheaper than a test per square.
+    let king_targets = king::lookup_attacks(s.king_sq) & !s.us_bb;
+    if !king_targets.is_empty() {
+        let occ_no_king = s.occ & !Bitboard::from(s.king_sq);
+        let use_map = king_targets.pop_cnt() > KING_TARGETS_TESTED_ONE_BY_ONE;
+        // Every square the enemy attacks, with our king lifted off the board so
+        // sliders see through it.
+        let danger = if !use_map {
+            Bitboard::empty()
+        } else {
+            let e = &s.enemy;
+            let them = !us;
+            let mut d = pawn_utils::forward(e[0] & !Bitboard::from(files::A), pawn_utils::capture(them, compass_rose::WEST))
+                | pawn_utils::forward(e[0] & !Bitboard::from(files::H), pawn_utils::capture(them, compass_rose::EAST));
+            for sq in e[5] {
+                d |= king::lookup_attacks(sq);
             }
-        }
-        let captures = targets & s.them_bb;
-        for to in captures {
-            if attackers_to(to, occ_no_king, !us, &s.enemy).is_empty() {
-                if !(Bitboard::from(to) & rook_q_bb).is_empty() {
-                    emit!(move_flags::KingMove<move_flags::CaptureRookQueenside>, s.king_sq, to);
-                } else if !(Bitboard::from(to) & rook_k_bb).is_empty() {
-                    emit!(move_flags::KingMove<move_flags::CaptureRookKingside>, s.king_sq, to);
-                } else {
-                    emit!(move_flags::KingMove<move_flags::Capture>, s.king_sq, to);
+            for sq in e[1] {
+                d |= knight::lookup_attacks(sq);
+            }
+            for sq in e[2] | e[4] {
+                d |= bishop::Bishop::lookup_attacks(sq, occ_no_king);
+            }
+            for sq in e[3] | e[4] {
+                d |= rook::Rook::lookup_attacks(sq, occ_no_king);
+            }
+            d
+        };
+
+        let attacked = |sq: Square| {
+            if use_map {
+                !(danger & Bitboard::from(sq)).is_empty()
+            } else {
+                !attackers_to(sq, occ_no_king, !us, &s.enemy).is_empty()
+            }
+        };
+        let safe = if use_map {
+            king_targets & !danger
+        } else {
+            let mut safe = Bitboard::empty();
+            for to in king_targets {
+                if !attacked(to) {
+                    safe |= Bitboard::from(to);
                 }
             }
-        }
-    }
+            safe
+        };
+        for_each_or_count!(safe & s.empty, 1, to => {
+            emit!(move_flags::KingMove<move_flags::Quiet>, s.king_sq, to);
+        });
+        emit_captures!(s.king_sq, safe & s.them_bb, KingMove);
 
-    // Castling, plus the king moves to the peeled f/d squares.
-    if castle_k {
-        debug_assert!(s.king_sq == home_king && !(s.us[3] & Bitboard::from(Square::from((files::H, rank)))).is_empty());
-        if attackers_to(f, occ_no_king, !us, &s.enemy).is_empty() {
-            emit!(move_flags::KingMove<move_flags::Quiet>, s.king_sq, f);
-            if attackers_to(g, occ_no_king, !us, &s.enemy).is_empty() {
+        if C::has_k::<T>() && n_checkers == 0 {
+            // f is a king target whenever the path is empty, so `safe` has it.
+            let path = Bitboard::from(f) | Bitboard::from(g);
+            if (path & s.occ).is_empty() && !(safe & Bitboard::from(f)).is_empty() && !attacked(g) {
+                debug_assert!(s.king_sq == home_king && !(s.us[3] & Bitboard::from(Square::from((files::H, rank)))).is_empty());
                 emit!(move_flags::KingCastle, s.king_sq, g);
             }
         }
-    }
-    if castle_q {
-        debug_assert!(s.king_sq == home_king && !(s.us[3] & Bitboard::from(Square::from((files::A, rank)))).is_empty());
-        if attackers_to(d, occ_no_king, !us, &s.enemy).is_empty() {
-            emit!(move_flags::KingMove<move_flags::Quiet>, s.king_sq, d);
-            if attackers_to(c, occ_no_king, !us, &s.enemy).is_empty() {
+        if C::has_q::<T>() && n_checkers == 0 {
+            let path = Bitboard::from(d) | Bitboard::from(c) | Bitboard::from(b);
+            if (path & s.occ).is_empty() && !(safe & Bitboard::from(d)).is_empty() && !attacked(c) {
+                debug_assert!(s.king_sq == home_king && !(s.us[3] & Bitboard::from(Square::from((files::A, rank)))).is_empty());
                 emit!(move_flags::QueenCastle, s.king_sq, c);
             }
         }
