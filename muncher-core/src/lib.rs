@@ -1,5 +1,6 @@
 #![allow(unused_labels)]
 #![allow(non_camel_case_types)]
+#![allow(clippy::type_complexity)]
 #![feature(const_trait_impl)]
 #![feature(const_cmp)]
 #![feature(const_convert)]
