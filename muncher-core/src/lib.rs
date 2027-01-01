@@ -627,7 +627,7 @@ fn attackers_to(to: Square, occ: Bitboard, by: Color, p: &[Bitboard; 6]) -> Bitb
 /// If `sq` is pinned against our king, restrict it to the pin ray; otherwise allow
 /// everything.
 const fn pin_mask(sq: Square, sq_bb: Bitboard, blockers: Bitboard, king_sq: Square) -> Bitboard {
-    assert!(sq_bb == Bitboard::from(sq));
+    debug_assert!(sq_bb == Bitboard::from(sq));
 
     if (Bitboard::from(sq) & blockers).is_empty() {
         Bitboard::full()
