@@ -1257,10 +1257,6 @@ where
         }
     }
 
-    // Castling is decided before the king moves. When a castling path is
-    // empty, castling has to test f1/d1 (f8/d8) anyway, so that square is
-    // taken out of the king loop and tested once below, for both the king
-    // move there and the castle. The loop itself stays untouched.
     // Castling rights live only in the type-level `C`, and it is exact: king
     // moves, home-rook moves and captures of a home rook all carry flags that
     // drop the right. So the castling gate is a compile-time constant, and a
