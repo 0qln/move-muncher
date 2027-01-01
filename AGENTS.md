@@ -82,6 +82,12 @@ hot path — keep changes surgical.
   rook makes a quiet/capture move (a `Quiet` flag can't say *which* piece
   moved). So `C::has_color::<T>()` is only a "could this color ever castle"
   gate, never a "may castle now" check — that's the runtime `u8`'s job.
+- Positions enter only through `LegalBoard::parse` (one king per side, side
+  not to move not in check, no back-rank pawns, castling rights backed by king
+  and rook on home squares, ep square after a real double push). `Pos::new` is
+  private and takes a `LegalBoard`, so the hot path trusts these invariants
+  (`unwrap_unchecked`, no re-checks) instead of testing them at every node.
+  A new invariant the hot path relies on belongs in `parse`, not in `fold_moves`.
 
 ## Lessons learned (do not reintroduce these)
 

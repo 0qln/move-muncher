@@ -7,6 +7,7 @@
 
 use engine::core::{
     bitboard::Bitboard,
+    castling::CastlingSide,
     color::{Color, colors},
     coordinates::{EpCaptureSquare, EpTargetSquare, Square, castling as castling_utils, compass_rose, files, pawn_utils},
     move_iter::{bishop, king, knight, pawn, rook, sliding_piece::SlidingAttacks},
@@ -241,6 +242,104 @@ impl Board {
     /// `Board`. Clocks aren't tracked, so they print as `0 1`.
     pub fn to_fen(&self, turn: RtTurn) -> String {
         FenExport(&BoardFen(self, turn)).to_string()
+    }
+}
+
+/// A board that satisfies every invariant move generation relies on. The field
+/// is private and `parse` is the only constructor, so holding one proves the
+/// checks ran. Legal moves preserve the invariants (a king is never captured;
+/// a castling right is cleared when its king or rook leaves home or the rook
+/// is captured), so `fold_moves` trusts them at every depth instead of
+/// re-checking at every node.
+pub struct LegalBoard(Board);
+
+/// Why a FEN doesn't describe a position move generation can start from.
+#[derive(Debug)]
+pub enum PositionError {
+    Fen(FenParseError),
+    KingCount {
+        side: RtSide,
+        count: u32,
+    },
+    /// The side that just moved left its own king in check.
+    OpponentInCheck,
+    PawnOnBackRank(Square),
+    /// A castling right without its king and rook on their home squares.
+    CastlingWithoutPieces {
+        side: RtSide,
+        wing: CastlingSide,
+    },
+    /// The en-passant square doesn't follow a double pawn push.
+    InvalidEpSquare(Square),
+}
+
+impl From<FenParseError> for PositionError {
+    fn from(e: FenParseError) -> Self {
+        PositionError::Fen(e)
+    }
+}
+
+impl LegalBoard {
+    /// Parses a FEN and checks the invariants move generation relies on.
+    /// Returns the side to move and the castling-rights mask alongside, which
+    /// `perft_fen` turns into `Pos`'s type parameters.
+    pub fn parse(fen: &str) -> Result<(LegalBoard, RtSide, u8), PositionError> {
+        let (board, side, castling) = parse_fen(fen)?;
+        let us = side.color();
+        let them = !us;
+        let pieces = &board.pieces;
+        let occ = pieces.get_occupancy();
+
+        for color in [us, them] {
+            let count = pieces.get_bitboard(piece_type::KING, color).pop_cnt();
+            if count != 1 {
+                return Err(PositionError::KingCount {
+                    side: RtSide::from(color),
+                    count,
+                });
+            }
+        }
+
+        if let Some(their_king) = pieces.get_bitboard(piece_type::KING, them).lsb()
+            && !attackers_to(their_king, occ, us, &piece_array(pieces, us)).is_empty()
+        {
+            return Err(PositionError::OpponentInCheck);
+        }
+
+        let back_ranks = Bitboard::from(castling_utils::castling_rank(WHITE)) | Bitboard::from(castling_utils::castling_rank(BLACK));
+        if let Some(sq) = (pieces.get_piece_bb(piece_type::PAWN) & back_ranks).lsb() {
+            return Err(PositionError::PawnOnBackRank(sq));
+        }
+
+        for color in [WHITE, BLACK] {
+            let rank = castling_utils::castling_rank(color);
+            let king_home = Bitboard::from(Square::from((files::E, rank)));
+            for (wing, rook_file) in [(KING_SIDE, files::H), (QUEEN_SIDE, files::A)] {
+                let rook_home = Bitboard::from(Square::from((rook_file, rank)));
+                let pieces_home = !(pieces.get_bitboard(piece_type::KING, color) & king_home).is_empty()
+                    && !(pieces.get_bitboard(piece_type::ROOK, color) & rook_home).is_empty();
+                if board.castling.is_true(wing, color) && !pieces_home {
+                    return Err(PositionError::CastlingWithoutPieces {
+                        side: RtSide::from(color),
+                        wing,
+                    });
+                }
+            }
+        }
+
+        // The capture square holds the pawn that just double-pushed: it must be
+        // on that push's destination rank, with the two squares it passed empty.
+        if let Some(cap) = board.ep_square.v() {
+            let cap_bb = Bitboard::from(cap);
+            let push_rank = pawn_utils::forward(Bitboard::from(pawn_utils::start_rank(them)), pawn_utils::double_step(them));
+            let passed = pawn_utils::backward(cap_bb, pawn_utils::single_step(them)) | pawn_utils::backward(cap_bb, pawn_utils::double_step(them));
+            let is_their_pawn = !(pieces.get_bitboard(piece_type::PAWN, them) & cap_bb).is_empty();
+            if (push_rank & cap_bb).is_empty() || !is_their_pawn || !(passed & occ).is_empty() {
+                return Err(PositionError::InvalidEpSquare(cap));
+            }
+        }
+
+        Ok((LegalBoard(board), side, castling))
     }
 }
 
@@ -503,7 +602,7 @@ pub struct Pos<'a, 'id, Turn, Castling, EpSquare> {
     _castling: PhantomData<Castling>,
     _ep_square: PhantomData<EpSquare>,
 
-    board: &'a GhostCell<'id, Board>,
+    board: &'a GhostCell<'id, LegalBoard>,
 }
 
 impl<T, C, Ep> Clone for Pos<'_, '_, T, C, Ep> {
@@ -514,7 +613,9 @@ impl<T, C, Ep> Clone for Pos<'_, '_, T, C, Ep> {
 impl<T, C, Ep> Copy for Pos<'_, '_, T, C, Ep> {}
 
 impl<'a, 'id, T, C, Ep> Pos<'a, 'id, T, C, Ep> {
-    pub fn new(board: &'a GhostCell<'id, Board>) -> Self {
+    /// Private: only `perft_fen` builds a `Pos`, choosing `T`, `C` and `Ep` from
+    /// the same parse that produced the board, so the type state matches it.
+    fn new(board: &'a GhostCell<'id, LegalBoard>) -> Self {
         Pos {
             _turn: PhantomData,
             _castling: PhantomData,
@@ -526,7 +627,7 @@ impl<'a, 'id, T, C, Ep> Pos<'a, 'id, T, C, Ep> {
 
 impl<'a, 'id, T: Turn, C: Castling, Ep: EpSquare> Pos<'a, 'id, T, C, Ep> {
     fn make_move<M: Move>(&self, m: M, token: &mut GhostToken<'id>) -> (Pos<'a, 'id, T::Next, C::Next<M, T>, Ep::Next<M>>, Undo) {
-        let board = self.board.borrow_mut(token);
+        let board = &mut self.board.borrow_mut(token).0;
         let undo = <M::Flag as MoveFlag>::make(board, m.from(), m.to(), T::COLOR);
         (
             Pos {
@@ -540,7 +641,7 @@ impl<'a, 'id, T: Turn, C: Castling, Ep: EpSquare> Pos<'a, 'id, T, C, Ep> {
     }
 
     fn unmake_move<M: Move>(&self, m: M, undo: Undo, token: &mut GhostToken<'id>) {
-        let board = self.board.borrow_mut(token);
+        let board = &mut self.board.borrow_mut(token).0;
         // `T` is the side to move after the move was made, so the mover is the previous side.
         <M::Flag as MoveFlag>::unmake(board, m.from(), m.to(), T::Prev::COLOR, undo);
     }
@@ -670,14 +771,14 @@ where
     // we can't hold `&Board` while the visitor below takes the token mutably;
     // this copies ~a dozen `u64` bitboards, not the board itself.
     let s = {
-        let board = pos.board.borrow(token);
+        let board = &pos.board.borrow(token).0;
         let occ = board.pieces.get_occupancy();
         let us_pieces = piece_array(&board.pieces, us);
         let enemy = piece_array(&board.pieces, !us);
 
-        let king_sq = us_pieces[5]
-            .lsb()
-            .unwrap_or_else(|| panic!("no king for side to move ({us}); FEN: {}", board.to_fen(us)));
+        // SAFETY: a `Pos` only exists for a `LegalBoard`, which has exactly one
+        // king per side, and legal moves never capture a king.
+        let king_sq = unsafe { us_pieces[5].lsb().unwrap_unchecked() };
         let checkers = attackers_to(king_sq, occ, !us, &enemy);
 
         // X-ray blockers (pinned pieces).
@@ -997,7 +1098,7 @@ where
                 | pawn_utils::backward(pawn_utils::forward(pawns & !h_file, east) & tgt_bb, east);
             for from in ep_from {
                 let legal = {
-                    let board = pos.board.borrow_mut(token);
+                    let board = &mut pos.board.borrow_mut(token).0;
                     let captured = board.remove_piece(cap);
                     board.move_piece(from, tgt);
                     let occ_after = board.pieces.get_occupancy();
@@ -1039,15 +1140,16 @@ where
     }
 
     // todo: also most of this can be optimized away by keeping track of castling at comp time.
-    // Castling. Rights
-    // are tracked at runtime in `Board::castling` and cleared when a king or
-    // rook moves (or an enemy rook is captured on its home square); the home-
-    // square checks below are a defensive extra.
+    // Castling. Rights are tracked at runtime in `Board::castling` and cleared
+    // when a king or rook moves (or an enemy rook is captured on its home
+    // square). So a set right implies king and rook on their home squares:
+    // `LegalBoard::parse` checks that at the root, and the clearing keeps it.
     if n_checkers == 0 && C::has_color::<T>() {
         let rank = castling_utils::castling_rank(us);
         let home_king = Square::from((files::E, rank));
         let occ_no_king = s.occ & !Bitboard::from(s.king_sq);
-        if s.castling.is_true(KING_SIDE, us) && s.king_sq == home_king && !(s.us[3] & Bitboard::from(Square::from((files::H, rank)))).is_empty() {
+        if s.castling.is_true(KING_SIDE, us) {
+            debug_assert!(s.king_sq == home_king && !(s.us[3] & Bitboard::from(Square::from((files::H, rank)))).is_empty());
             let f = Square::from((files::F, rank));
             let g = Square::from((files::G, rank));
             let path = Bitboard::from(f) | Bitboard::from(g);
@@ -1058,7 +1160,8 @@ where
                 emit!(move_flags::KingCastle, s.king_sq, g);
             }
         }
-        if s.castling.is_true(QUEEN_SIDE, us) && s.king_sq == home_king && !(s.us[3] & Bitboard::from(Square::from((files::A, rank)))).is_empty() {
+        if s.castling.is_true(QUEEN_SIDE, us) {
+            debug_assert!(s.king_sq == home_king && !(s.us[3] & Bitboard::from(Square::from((files::A, rank)))).is_empty());
             let d = Square::from((files::D, rank));
             let c = Square::from((files::C, rank));
             let b = Square::from((files::B, rank));
@@ -1076,10 +1179,19 @@ where
 }
 
 /// Runtime side to move.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RtSide {
     White,
     Black,
+}
+
+impl RtSide {
+    const fn color(self) -> Color {
+        match self {
+            RtSide::White => colors::WHITE,
+            RtSide::Black => colors::BLACK,
+        }
+    }
 }
 
 const impl From<RtTurn> for RtSide {
@@ -1089,7 +1201,8 @@ const impl From<RtTurn> for RtSide {
 }
 
 /// Parse a FEN into a board, the side to move, and the castling-rights bitmask.
-pub fn parse_fen(fen: &str) -> Result<(Board, RtSide, u8), FenParseError> {
+/// Syntax only; `LegalBoard::parse` adds the checks move generation relies on.
+fn parse_fen(fen: &str) -> Result<(Board, RtSide, u8), FenParseError> {
     let FenParts {
         pieces,
         turn,
@@ -1130,8 +1243,8 @@ macro_rules! perft_fen_dispatch {
 
 /// Run perft from an arbitrary FEN string.
 pub fn perft_fen(fen: &str, depth: u8) -> u64 {
-    let (board, side, castling) = parse_fen(fen).expect("Invalid FEN");
-    let has_ep = board.ep_square.is_some();
+    let (board, side, castling) = LegalBoard::parse(fen).expect("Invalid FEN");
+    let has_ep = board.0.ep_square.is_some();
     GhostToken::new(|mut token| {
         let cell = GhostCell::new(board);
         if has_ep {
@@ -1157,6 +1270,56 @@ mod tests {
             let turn = if side == RtSide::White { colors::WHITE } else { colors::BLACK };
             assert_eq!(board.to_fen(turn), fen);
         }
+    }
+
+    #[test]
+    fn legal_board_round_trips() {
+        for fen in [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+            "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+            "rnbqkbnr/pppp1ppp/8/8/4Pp2/8/PPPP2PP/RNBQKBNR b KQkq e3 0 1",
+            "4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1",
+        ] {
+            let (board, side, _) = LegalBoard::parse(fen).unwrap();
+            assert_eq!(board.0.to_fen(side.color()), fen);
+        }
+    }
+
+    #[test]
+    fn legal_board_rejects_broken_positions() {
+        let err = |fen| LegalBoard::parse(fen).err().unwrap_or_else(|| panic!("accepted {fen}"));
+
+        assert!(matches!(
+            err("4k3/8/8/8/8/8/8/8 w - - 0 1"),
+            PositionError::KingCount {
+                side: RtSide::White,
+                count: 0
+            }
+        ));
+        assert!(matches!(
+            err("4k2k/8/8/8/8/8/8/4K3 w - - 0 1"),
+            PositionError::KingCount {
+                side: RtSide::Black,
+                count: 2
+            }
+        ));
+        // White to move while the black king stands in the e-file rook's line.
+        assert!(matches!(err("4k3/8/8/8/8/8/8/4RK2 w - - 0 1"), PositionError::OpponentInCheck));
+        assert!(matches!(err("P3k3/8/8/8/8/8/8/4K3 w - - 0 1"), PositionError::PawnOnBackRank(_)));
+        // Right without the rook, and right with the king off e1.
+        assert!(matches!(
+            err("4k3/8/8/8/8/8/8/4K3 w K - 0 1"),
+            PositionError::CastlingWithoutPieces { side: RtSide::White, .. }
+        ));
+        assert!(matches!(
+            err("4k3/8/8/8/8/8/8/3K3R w K - 0 1"),
+            PositionError::CastlingWithoutPieces { side: RtSide::White, .. }
+        ));
+        // No pawn behind d6, and a pawn that couldn't have passed d7.
+        assert!(matches!(err("4k3/8/8/8/8/8/8/4K3 w - d6 0 1"), PositionError::InvalidEpSquare(_)));
+        assert!(matches!(err("4k3/3p4/8/3pP3/8/8/8/4K3 w - d6 0 1"), PositionError::InvalidEpSquare(_)));
     }
 
     fn assert_perft(fen: &str, depth: u8, expected: u64) {
