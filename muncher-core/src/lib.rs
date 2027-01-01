@@ -1021,12 +1021,11 @@ where
 
     // Non-king pieces (no moves resolve a double check).
     if n_checkers <= 1 {
-        // Knights.
-        let knights = s.us[1];
+        // Knights. A pinned knight can never move, so only unpinned ones are
+        // looped over, with no pin test per knight.
+        let knights = s.us[1] & !s.blockers;
         for from in knights {
-            let from_bb = Bitboard::from(from);
-            let mask = pin_mask(from, from_bb, s.blockers, s.king_sq);
-            let targets = knight::lookup_attacks(from) & mask;
+            let targets = knight::lookup_attacks(from);
 
             let quiets = targets & quiet_mask;
             for_each_or_count!(quiets, 1, to => {
@@ -1038,12 +1037,13 @@ where
 
         // Rook-like sliders (rooks + queens).
         // TODO: deduplicate the pin_mask computation for the queens
+        // Sliders are looped over in two sets, unpinned and pinned, so only the
+        // (rare) pinned ones pay for the pin ray. `$mask` gives a piece's
+        // allowed squares.
         macro_rules! rook_like_moves {
-            ($from_set:expr, $quiet:ty $(, $wrap:ident)?) => {
+            ($from_set:expr, $mask:expr, $quiet:ty $(, $wrap:ident)?) => {
                 for from in $from_set {
-                    let from_bb = Bitboard::from(from);
-                    let mask = pin_mask(from, from_bb, s.blockers, s.king_sq);
-                    let targets = rook::Rook::lookup_attacks(from, s.occ) & mask;
+                    let targets = rook::Rook::lookup_attacks(from, s.occ) & $mask(from);
 
                     let quiets = targets & quiet_mask;
                     for_each_or_count!(quiets, 1, to => {
@@ -1070,24 +1070,35 @@ where
             Bitboard::empty()
         };
         debug_assert!((s.us[3] & (home_rook_k | home_rook_q)) == (home_rook_k | home_rook_q));
-        rook_like_moves!((s.us[3] | s.us[4]) & !(home_rook_k | home_rook_q), move_flags::Quiet);
-        rook_like_moves!(home_rook_k, move_flags::RookLeavesK<move_flags::Quiet>, RookLeavesK);
-        rook_like_moves!(home_rook_q, move_flags::RookLeavesQ<move_flags::Quiet>, RookLeavesQ);
+        // A home rook is never pinned: with the right, the king stands on e1/e8,
+        // and a pinner would have to stand beyond the corner.
+        debug_assert!(((home_rook_k | home_rook_q) & s.blockers).is_empty());
+        let unpinned = |_| Bitboard::full();
+        let pinned = |from| Bitboard::ray(from, s.king_sq);
+        let rook_like = (s.us[3] | s.us[4]) & !(home_rook_k | home_rook_q);
+        rook_like_moves!(rook_like & !s.blockers, unpinned, move_flags::Quiet);
+        rook_like_moves!(rook_like & s.blockers, pinned, move_flags::Quiet);
+        rook_like_moves!(home_rook_k, unpinned, move_flags::RookLeavesK<move_flags::Quiet>, RookLeavesK);
+        rook_like_moves!(home_rook_q, unpinned, move_flags::RookLeavesQ<move_flags::Quiet>, RookLeavesQ);
 
-        // Bishop-like sliders (bishops + queens).
-        let b_n_q = s.us[2] | s.us[4];
-        for from in b_n_q {
-            let from_bb = Bitboard::from(from);
-            let mask = pin_mask(from, from_bb, s.blockers, s.king_sq);
-            let targets = bishop::Bishop::lookup_attacks(from, s.occ) & mask;
+        // Bishop-like sliders (bishops + queens), split the same way.
+        macro_rules! bishop_like_moves {
+            ($from_set:expr, $mask:expr) => {
+                for from in $from_set {
+                    let targets = bishop::Bishop::lookup_attacks(from, s.occ) & $mask(from);
 
-            let quiets = targets & quiet_mask;
-            for_each_or_count!(quiets, 1, to => {
-                emit!(move_flags::Quiet, from, to);
-            });
+                    let quiets = targets & quiet_mask;
+                    for_each_or_count!(quiets, 1, to => {
+                        emit!(move_flags::Quiet, from, to);
+                    });
 
-            emit_captures!(from, targets & capture_mask);
+                    emit_captures!(from, targets & capture_mask);
+                }
+            };
         }
+        let bishop_like = s.us[2] | s.us[4];
+        bishop_like_moves!(bishop_like & !s.blockers, unpinned);
+        bishop_like_moves!(bishop_like & s.blockers, pinned);
 
         // Pawns. With enough pawns, bulk-generate the unpinned ones with
         // bitboard shifts; below that the fixed shift overhead isn't worth it
