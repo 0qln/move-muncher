@@ -10,7 +10,7 @@ edition = "2024"
 bench = false
 
 [dependencies]
-engine = { path = "../../nephrid/engine" }
+engine = { git = "https://github.com/0qln/nephrid", default-features = false }
 ghost-cell = "0.2"
 static_assertions = "1.1.0"
 

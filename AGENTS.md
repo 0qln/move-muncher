@@ -22,6 +22,10 @@ solution over a runtime branch in the hot path.
   `engine` crate for primitives (`Bitboard`, `Square`, magic/`pext` slider
   lookups, attack tables, FEN parsing via `PieceInfo`) but has its own board,
   movegen and make/unmake. Treat nephrid as the correctness oracle.
+  The dependency is a git dependency on nephrid's GitHub repo, pinned by
+  `Cargo.lock` (`cargo update -p engine` to move it), not the local checkout.
+  It uses `default-features = false`: the default `nnue` feature embeds a
+  network from Git LFS, which cargo's git checkout doesn't fetch.
 - `~/repos/Gigantua` — a fast C++ perft (`nix run . -- "<fen>" <depth>`), the
   speed reference. Its `Movelist.hpp` is where several of the techniques below
   came from.

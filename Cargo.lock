@@ -1092,6 +1092,7 @@ dependencies = [
 [[package]]
 name = "chess"
 version = "0.0.0"
+source = "git+https://github.com/0qln/nephrid#9696d73ba497c8adfc0ee2586d13092f0d026555"
 dependencies = [
  "const_for",
  "impl_ops",
@@ -2208,6 +2209,7 @@ dependencies = [
 [[package]]
 name = "engine"
 version = "26.8.22+dba0a7f"
+source = "git+https://github.com/0qln/nephrid#9696d73ba497c8adfc0ee2586d13092f0d026555"
 dependencies = [
  "approx",
  "burn",
