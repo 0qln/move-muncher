@@ -1159,11 +1159,33 @@ where
         }
     }
 
+    // Castling is decided before the king moves. When a castling path is
+    // empty, castling has to test f1/d1 (f8/d8) anyway, so that square is
+    // taken out of the king loop and tested once below, for both the king
+    // move there and the castle. The loop itself stays untouched.
+    // todo: also most of this can be optimized away by keeping track of castling at comp time.
+    // Rights are tracked at runtime in `Board::castling` and cleared when a
+    // king or rook moves (or an enemy rook is captured on its home square).
+    // So a set right implies king and rook on their home squares:
+    // `LegalBoard::parse` checks that at the root, and the clearing keeps it.
+    let occ_no_king = s.occ & !Bitboard::from(s.king_sq);
+    let rank = castling_utils::castling_rank(us);
+    let home_king = Square::from((files::E, rank));
+    let f = Square::from((files::F, rank));
+    let g = Square::from((files::G, rank));
+    let d = Square::from((files::D, rank));
+    let c = Square::from((files::C, rank));
+    let b = Square::from((files::B, rank));
+    let may_castle = n_checkers == 0 && C::has_color::<T>();
+    let castle_k = may_castle && s.castling.is_true(KING_SIDE, us) && ((Bitboard::from(f) | Bitboard::from(g)) & s.occ).is_empty();
+    let castle_q =
+        may_castle && s.castling.is_true(QUEEN_SIDE, us) && ((Bitboard::from(d) | Bitboard::from(c) | Bitboard::from(b)) & s.occ).is_empty();
+    let peeled = if castle_k { Bitboard::from(f) } else { Bitboard::empty() } | if castle_q { Bitboard::from(d) } else { Bitboard::empty() };
+
     // King moves
     {
-        let occ_no_king = s.occ & !Bitboard::from(s.king_sq);
         let targets = king::lookup_attacks(s.king_sq) & !s.us_bb;
-        let quiets = targets & s.empty;
+        let quiets = targets & s.empty & !peeled;
         for to in quiets {
             if attackers_to(to, occ_no_king, !us, &s.enemy).is_empty() {
                 emit!(move_flags::Quiet, s.king_sq, to);
@@ -1183,37 +1205,21 @@ where
         }
     }
 
-    // todo: also most of this can be optimized away by keeping track of castling at comp time.
-    // Castling. Rights are tracked at runtime in `Board::castling` and cleared
-    // when a king or rook moves (or an enemy rook is captured on its home
-    // square). So a set right implies king and rook on their home squares:
-    // `LegalBoard::parse` checks that at the root, and the clearing keeps it.
-    if n_checkers == 0 && C::has_color::<T>() {
-        let rank = castling_utils::castling_rank(us);
-        let home_king = Square::from((files::E, rank));
-        let occ_no_king = s.occ & !Bitboard::from(s.king_sq);
-        if s.castling.is_true(KING_SIDE, us) {
-            debug_assert!(s.king_sq == home_king && !(s.us[3] & Bitboard::from(Square::from((files::H, rank)))).is_empty());
-            let f = Square::from((files::F, rank));
-            let g = Square::from((files::G, rank));
-            let path = Bitboard::from(f) | Bitboard::from(g);
-            if (path & s.occ).is_empty()
-                && attackers_to(f, occ_no_king, !us, &s.enemy).is_empty()
-                && attackers_to(g, occ_no_king, !us, &s.enemy).is_empty()
-            {
+    // Castling, plus the king moves to the peeled f/d squares.
+    if castle_k {
+        debug_assert!(s.king_sq == home_king && !(s.us[3] & Bitboard::from(Square::from((files::H, rank)))).is_empty());
+        if attackers_to(f, occ_no_king, !us, &s.enemy).is_empty() {
+            emit!(move_flags::Quiet, s.king_sq, f);
+            if attackers_to(g, occ_no_king, !us, &s.enemy).is_empty() {
                 emit!(move_flags::KingCastle, s.king_sq, g);
             }
         }
-        if s.castling.is_true(QUEEN_SIDE, us) {
-            debug_assert!(s.king_sq == home_king && !(s.us[3] & Bitboard::from(Square::from((files::A, rank)))).is_empty());
-            let d = Square::from((files::D, rank));
-            let c = Square::from((files::C, rank));
-            let b = Square::from((files::B, rank));
-            let path = Bitboard::from(d) | Bitboard::from(c) | Bitboard::from(b);
-            if (path & s.occ).is_empty()
-                && attackers_to(d, occ_no_king, !us, &s.enemy).is_empty()
-                && attackers_to(c, occ_no_king, !us, &s.enemy).is_empty()
-            {
+    }
+    if castle_q {
+        debug_assert!(s.king_sq == home_king && !(s.us[3] & Bitboard::from(Square::from((files::A, rank)))).is_empty());
+        if attackers_to(d, occ_no_king, !us, &s.enemy).is_empty() {
+            emit!(move_flags::Quiet, s.king_sq, d);
+            if attackers_to(c, occ_no_king, !us, &s.enemy).is_empty() {
                 emit!(move_flags::QueenCastle, s.king_sq, c);
             }
         }
