@@ -184,21 +184,17 @@ impl<F: MoveFlag> Move for MoveValue<F> {
 }
 
 /// The board: piece placement (`PieceInfo`) plus the runtime en-passant square.
-/// Turn, castling and en-passant availability live in the type parameters of
-/// `Pos`; only the *square* is runtime.
+/// Turn, castling rights and en-passant availability live in the type
+/// parameters of `Pos`; only the en-passant *square* is runtime.
 pub struct Board {
     pieces: PieceInfo,
     ep_square: EpCaptureSquare,
-    // todo: make castling state comp time?
-    castling: RtCastling,
 }
 
-/// What every move restores: the en-passant square and castling rights it
-/// replaced.
+/// What every move restores: the en-passant square it replaced.
 #[derive(Clone, Copy)]
 pub struct Undo {
     prev_ep: EpCaptureSquare,
-    prev_castling: RtCastling,
 }
 
 /// A capture's undo also holds the captured piece. Only capture flags produce
@@ -221,35 +217,20 @@ impl Board {
         self.pieces.put_piece(sq, piece, &mut ());
     }
 
-    fn begin_move(&mut self, from: Square, us: Color) -> Undo {
+    fn begin_move(&mut self) -> Undo {
         let prev_ep = self.ep_square;
-        let prev_castling = self.castling;
         self.ep_square = EpCaptureSquare::none();
-
-        // A king or rook leaving its home square forfeits the matching rights.
-        // (Captured home rooks are handled by the capture flags /
-        // `forfeit_captured_rook`.)
-        self.castling.forfeit_on_leave(from, us);
-
-        Undo { prev_ep, prev_castling }
+        Undo { prev_ep }
     }
 
     fn end_move(&mut self, undo: Undo) {
         self.ep_square = undo.prev_ep;
-        self.castling = undo.prev_castling;
     }
 
-    /// Capturing an enemy rook on its home square forfeits that side's castling
-    /// right. Promotion captures are the only captures that still need this
-    /// runtime check: a pawn landing on the back rank may take a home rook.
-    fn forfeit_captured_rook(&mut self, to: Square, us: Color) {
-        self.castling.forfeit_on_rook_captured(to, !us);
-    }
-
-    /// Debug FEN. `turn` is passed in because it lives in `Pos`'s type, not in
-    /// `Board`. Clocks aren't tracked, so they print as `0 1`.
-    pub fn to_fen(&self, turn: RtTurn) -> String {
-        FenExport(&BoardFen(self, turn)).to_string()
+    /// Debug FEN. `turn` and `castling` are passed in because they live in
+    /// `Pos`'s type, not in `Board`. Clocks aren't tracked, so they print as `0 1`.
+    pub fn to_fen(&self, turn: RtTurn, castling: RtCastling) -> String {
+        FenExport(&BoardFen(self, turn, castling)).to_string()
     }
 }
 
@@ -289,9 +270,9 @@ impl From<FenParseError> for PositionError {
 
 impl LegalBoard {
     /// Parses a FEN and checks the invariants move generation relies on.
-    /// Returns the side to move and the castling-rights mask alongside, which
+    /// Returns the side to move and the castling rights alongside, which
     /// `perft_fen` turns into `Pos`'s type parameters.
-    pub fn parse(fen: &str) -> Result<(LegalBoard, RtSide, u8), PositionError> {
+    pub fn parse(fen: &str) -> Result<(LegalBoard, RtSide, RtCastling), PositionError> {
         let (board, side, castling) = parse_fen(fen)?;
         let us = side.color();
         let them = !us;
@@ -326,7 +307,7 @@ impl LegalBoard {
                 let rook_home = Bitboard::from(Square::from((rook_file, rank)));
                 let pieces_home = !(pieces.get_bitboard(piece_type::KING, color) & king_home).is_empty()
                     && !(pieces.get_bitboard(piece_type::ROOK, color) & rook_home).is_empty();
-                if board.castling.is_true(wing, color) && !pieces_home {
+                if castling.is_true(wing, color) && !pieces_home {
                     return Err(PositionError::CastlingWithoutPieces {
                         side: RtSide::from(color),
                         wing,
@@ -352,7 +333,7 @@ impl LegalBoard {
 }
 
 /// Adapter giving `Board` + the type-level turn the shape `FenExport` wants.
-struct BoardFen<'a>(&'a Board, RtTurn);
+struct BoardFen<'a>(&'a Board, RtTurn, RtCastling);
 
 impl FenSource for BoardFen<'_> {
     fn pieces(&self) -> &PieceInfo {
@@ -362,7 +343,7 @@ impl FenSource for BoardFen<'_> {
         self.1
     }
     fn castling(&self) -> RtCastling {
-        self.0.castling
+        self.2
     }
     // the stored color is that of the pawn being captured, i.e. the side not to move
     fn ep_target(&self) -> EpTargetSquare {
@@ -375,7 +356,6 @@ impl Default for Board {
         Board {
             pieces: PieceInfo::default(),
             ep_square: EpCaptureSquare::none(),
-            castling: RtCastling::empty(),
         }
     }
 }
@@ -438,8 +418,8 @@ mod move_flags {
         type ApplyCastling<C: Castling, T: Turn> = C;
         type ApplyEp = ep_squares::None;
         type Undo = Undo;
-        fn make(board: &mut Board, from: Square, to: Square, us: Color) -> Undo {
-            let undo = board.begin_move(from, us);
+        fn make(board: &mut Board, from: Square, to: Square, _us: Color) -> Undo {
+            let undo = board.begin_move();
             board.move_piece(from, to);
             undo
         }
@@ -453,8 +433,8 @@ mod move_flags {
         type ApplyCastling<C: Castling, T: Turn> = C;
         type ApplyEp = ep_squares::Some;
         type Undo = Undo;
-        fn make(board: &mut Board, from: Square, to: Square, us: Color) -> Undo {
-            let undo = board.begin_move(from, us);
+        fn make(board: &mut Board, from: Square, to: Square, _us: Color) -> Undo {
+            let undo = board.begin_move();
             board.move_piece(from, to);
             // SAFETY: if the input move is a double pawn push, this is correct. The
             // capture square is the doubled pawn's destination square.
@@ -471,9 +451,9 @@ mod move_flags {
         type ApplyCastling<C: Castling, T: Turn> = C;
         type ApplyEp = ep_squares::None;
         type Undo = CaptureUndo;
-        fn make(board: &mut Board, from: Square, to: Square, us: Color) -> CaptureUndo {
+        fn make(board: &mut Board, from: Square, to: Square, _us: Color) -> CaptureUndo {
             let captured = board.remove_piece(to);
-            let base = board.begin_move(from, us);
+            let base = board.begin_move();
             board.move_piece(from, to);
             CaptureUndo { base, captured }
         }
@@ -488,11 +468,9 @@ mod move_flags {
         type ApplyCastling<C: Castling, T: Turn> = C::Take_Q<T::Next>;
         type ApplyEp = ep_squares::None;
         type Undo = CaptureUndo;
-        fn make(board: &mut Board, from: Square, to: Square, us: Color) -> CaptureUndo {
+        fn make(board: &mut Board, from: Square, to: Square, _us: Color) -> CaptureUndo {
             let captured = board.remove_piece(to);
-            let base = board.begin_move(from, us);
-            let them = !us;
-            board.castling.set_false(QUEEN_SIDE, them);
+            let base = board.begin_move();
             board.move_piece(from, to);
             CaptureUndo { base, captured }
         }
@@ -507,11 +485,9 @@ mod move_flags {
         type ApplyCastling<C: Castling, T: Turn> = C::Take_K<T::Next>;
         type ApplyEp = ep_squares::None;
         type Undo = CaptureUndo;
-        fn make(board: &mut Board, from: Square, to: Square, us: Color) -> CaptureUndo {
+        fn make(board: &mut Board, from: Square, to: Square, _us: Color) -> CaptureUndo {
             let captured = board.remove_piece(to);
-            let base = board.begin_move(from, us);
-            let them = !us;
-            board.castling.set_false(KING_SIDE, them);
+            let base = board.begin_move();
             board.move_piece(from, to);
             CaptureUndo { base, captured }
         }
@@ -528,7 +504,7 @@ mod move_flags {
         type Undo = CaptureUndo;
         fn make(board: &mut Board, from: Square, to: Square, us: Color) -> CaptureUndo {
             let captured = board.remove_piece(ep_capture_square(to, us));
-            let base = board.begin_move(from, us);
+            let base = board.begin_move();
             board.move_piece(from, to);
             CaptureUndo { base, captured }
         }
@@ -546,7 +522,7 @@ mod move_flags {
                 type ApplyEp = ep_squares::None;
                 type Undo = Undo;
                 fn make(board: &mut Board, from: Square, to: Square, us: Color) -> Undo {
-                    let undo = board.begin_move(from, us);
+                    let undo = board.begin_move();
                     board.remove_piece(from);
                     board.put_piece(to, Piece::from((us, $pt)));
                     undo
@@ -572,9 +548,7 @@ mod move_flags {
                 type Undo = CaptureUndo;
                 fn make(board: &mut Board, from: Square, to: Square, us: Color) -> CaptureUndo {
                     let captured = board.remove_piece(to);
-                    let base = board.begin_move(from, us);
-                    // A promoting pawn may capture a rook still on its home square.
-                    board.forfeit_captured_rook(to, us);
+                    let base = board.begin_move();
                     board.remove_piece(from);
                     board.put_piece(to, Piece::from((us, $pt)));
                     CaptureUndo { base, captured }
@@ -599,7 +573,7 @@ mod move_flags {
         type Undo = Undo;
         fn make(board: &mut Board, from: Square, to: Square, us: Color) -> Undo {
             let rank = castling_utils::castling_rank(us);
-            let undo = board.begin_move(from, us);
+            let undo = board.begin_move();
             board.move_piece(from, to);
             board.move_piece(Square::from((files::H, rank)), Square::from((files::F, rank)));
             undo
@@ -618,7 +592,7 @@ mod move_flags {
         type Undo = Undo;
         fn make(board: &mut Board, from: Square, to: Square, us: Color) -> Undo {
             let rank = castling_utils::castling_rank(us);
-            let undo = board.begin_move(from, us);
+            let undo = board.begin_move();
             board.move_piece(from, to);
             board.move_piece(Square::from((files::A, rank)), Square::from((files::D, rank)));
             undo
@@ -853,7 +827,6 @@ where
         checkers: Bitboard,
         blockers: Bitboard,
         ep_capture: EpCaptureSquare,
-        castling: RtCastling,
     }
 
     let us = T::COLOR;
@@ -894,7 +867,6 @@ where
             checkers,
             blockers,
             ep_capture: board.ep_square,
-            castling: board.castling,
         }
     };
 
@@ -1261,13 +1233,11 @@ where
     // empty, castling has to test f1/d1 (f8/d8) anyway, so that square is
     // taken out of the king loop and tested once below, for both the king
     // move there and the castle. The loop itself stays untouched.
-    // The type-level `C` is exact: king moves, home-rook moves and captures of
-    // a home rook all carry flags that drop the right. So the castling gate is
-    // a compile-time constant, and a right in `C` implies king and rook on
-    // their home squares (`LegalBoard::parse` checks that at the root). The
-    // runtime `Board::castling` tracks the same rights; debug builds check
-    // that they agree.
-    debug_assert_eq!(s.castling.v(), C::RIGHTS.v());
+    // Castling rights live only in the type-level `C`, and it is exact: king
+    // moves, home-rook moves and captures of a home rook all carry flags that
+    // drop the right. So the castling gate is a compile-time constant, and a
+    // right in `C` implies king and rook on their home squares
+    // (`LegalBoard::parse` checks that at the root).
     let occ_no_king = s.occ & !Bitboard::from(s.king_sq);
     let rank = castling_utils::castling_rank(us);
     let home_king = Square::from((files::E, rank));
@@ -1350,7 +1320,7 @@ const impl From<RtTurn> for RtSide {
 
 /// Parse a FEN into a board, the side to move, and the castling-rights bitmask.
 /// Syntax only; `LegalBoard::parse` adds the checks move generation relies on.
-fn parse_fen(fen: &str) -> Result<(Board, RtSide, u8), FenParseError> {
+fn parse_fen(fen: &str) -> Result<(Board, RtSide, RtCastling), FenParseError> {
     let FenParts {
         pieces,
         turn,
@@ -1362,12 +1332,11 @@ fn parse_fen(fen: &str) -> Result<(Board, RtSide, u8), FenParseError> {
     let board = Board {
         pieces,
         ep_square: EpCaptureSquare::from((ep_target, !turn)),
-        castling,
     };
 
     let side = RtSide::from(turn);
 
-    Ok((board, side, castling.v()))
+    Ok((board, side, castling))
 }
 
 macro_rules! perft_fen_dispatch {
@@ -1392,6 +1361,7 @@ macro_rules! perft_fen_dispatch {
 /// Run perft from an arbitrary FEN string.
 pub fn perft_fen(fen: &str, depth: u8) -> u64 {
     let (board, side, castling) = LegalBoard::parse(fen).expect("Invalid FEN");
+    let castling = castling.v();
     let has_ep = board.0.ep_square.is_some();
     GhostToken::new(|mut token| {
         let cell = GhostCell::new(board);
@@ -1414,9 +1384,9 @@ mod tests {
             "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R b KQkq - 0 1",
             "rnbqkbnr/pppp1ppp/8/8/4Pp2/8/PPPP2PP/RNBQKBNR b KQkq e3 0 1",
         ] {
-            let (board, side, _) = parse_fen(fen).unwrap();
+            let (board, side, castling) = parse_fen(fen).unwrap();
             let turn = if side == RtSide::White { colors::WHITE } else { colors::BLACK };
-            assert_eq!(board.to_fen(turn), fen);
+            assert_eq!(board.to_fen(turn, castling), fen);
         }
     }
 
@@ -1430,8 +1400,8 @@ mod tests {
             "rnbqkbnr/pppp1ppp/8/8/4Pp2/8/PPPP2PP/RNBQKBNR b KQkq e3 0 1",
             "4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1",
         ] {
-            let (board, side, _) = LegalBoard::parse(fen).unwrap();
-            assert_eq!(board.0.to_fen(side.color()), fen);
+            let (board, side, castling) = LegalBoard::parse(fen).unwrap();
+            assert_eq!(board.0.to_fen(side.color(), castling), fen);
         }
     }
 

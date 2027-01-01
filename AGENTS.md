@@ -33,8 +33,8 @@ en-passant availability are phantom type parameters, not runtime fields.
 - `Castling` = 16 states (`castling::_0000 .. _1111`), one per rights bitmask
 - `EpSquare` = `ep_squares::None | ep_squares::Some`
 
-Only what the type can't encode is runtime. `Board` holds `pieces: PieceInfo`,
-`ep_square: Option<Square>`, `castling: u8`, `history: Vec<Undo>`.
+Only what the type can't encode is runtime. `Board` holds `pieces: PieceInfo`
+and the en-passant square; castling rights exist only in `C`.
 
 ### Moves and make/unmake
 
@@ -45,6 +45,11 @@ A move is `MoveValue<F>` where `F: MoveFlag` is a ZST. Each flag
 - how to `make`/`unmake` the board;
 - how to transform the type-level state (`ApplyCastling<C, T>`, `ApplyEp`).
 
+Wrapper flags add a castling transition on top of the wrapped flag's board
+update: `KingMove<F>`, `RookLeavesK<F>`/`RookLeavesQ<F>` (a rook leaving its
+home square) and `TakesRookK<F>`/`TakesRookQ<F>` (a promotion capturing a home
+rook). They keep `C` exact.
+
 `Pos::make_move` returns `Pos<T::Next, C::Next<M, T>, Ep::Next<M>>`, so the type
 state advances in lockstep with the move at zero runtime cost.
 
@@ -52,8 +57,9 @@ state advances in lockstep with the move at zero runtime cost.
 
 Two gates rely on dead-code elimination to remove whole move classes:
 
-- castling: `if n_checkers == 0 && C::has_color::<T>() { ... }` (a `const trait`
-  method — `Castling` is `const trait`).
+- castling: `C::has_k::<T>()` / `C::has_q::<T>()` (`const trait` methods —
+  `Castling` is `const trait`), which also decide whether a home rook's moves
+  need the `RookLeaves*` flags.
 - en passant: `if Ep::AVAILABLE { ... }` (an associated const).
 
 For these to be correct, `perft_fen_dispatch!` must map the runtime FEN fields
@@ -77,11 +83,12 @@ hot path — keep changes surgical.
 ## Invariants
 
 - `Ep::AVAILABLE == true` iff `board.ep_square.is_some()`.
-- `board.castling` (runtime `u8`) is the source of truth for *current* rights.
-  The type-level `C` encodes the *initial* rights and goes stale when a king or
-  rook makes a quiet/capture move (a `Quiet` flag can't say *which* piece
-  moved). So `C::has_color::<T>()` is only a "could this color ever castle"
-  gate, never a "may castle now" check — that's the runtime `u8`'s job.
+- The type-level `C` is the only record of castling rights, and it is exact: a
+  right is in `C` iff its king and rook never left home and the rook wasn't
+  captured. Every move that can forfeit a right must carry a flag whose
+  `ApplyCastling` drops it (`KingMove`, `RookLeaves*`, `CaptureRook*`,
+  `TakesRook*`, the castles). A move emitted with a plain flag from a king or a
+  home rook makes `C` stale and generates illegal castles.
 - Positions enter only through `LegalBoard::parse` (one king per side, side
   not to move not in check, no back-rank pawns, castling rights backed by king
   and rook on home squares, ep square after a real double push). `Pos::new` is
@@ -91,10 +98,13 @@ hot path — keep changes surgical.
 
 ## Lessons learned (do not reintroduce these)
 
-- **Castling staleness.** Castling rights were once type-level-only; a quiet
-  king/rook move couldn't clear them, so the engine generated illegal castles in
-  "move away, return, castle" lines. Fixed with runtime `Board::castling`,
-  cleared in `begin_move` and restored in `end_move`.
+- **Castling staleness.** Castling rights were once type-level-only, and a
+  plain `Quiet` king/rook move couldn't clear them, so the engine generated
+  illegal castles in "move away, return, castle" lines. It was first fixed with
+  a runtime `Board::castling` byte; now the wrapper flags (`KingMove`,
+  `RookLeaves*`, `TakesRook*`) clear the rights in `C` itself, and the byte is
+  gone. While both existed, a debug check that they agreed at every node held
+  across the perft suite.
 - **`cargo bench` runs lib/bin too.** By default it also benches the lib/bin
   targets with the *standard* test harness, which rejects criterion flags
   (`--save-baseline`). Both crates set `bench = false`
